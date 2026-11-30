@@ -1,10 +1,34 @@
 // ==========================================
-// 7. 月曆後端業務邏輯（讀取無鎖高速、寫入原子整批處理＋快照復原）
+// 7. 月曆後端業務邏輯（統一群組解析、嚴格角色驗證、批次原子寫入＋快照復原）
 // ==========================================
-function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump) {
-  if (!groupId || !userId) throw new Error('SESSION_EXPIRED');
+function resolveCalendarApiGroup(userId, requestedGroupId) {
+  if (!userId) {
+    return { ok: false, errorCode: 'AUTH_INVALID_TOKEN', message: '登入已過期，請重新驗證' };
+  }
+  const grpRes = resolveActiveGroupForUser(userId, requestedGroupId || '');
+  if (grpRes.status === 'NO_GROUP') {
+    return { ok: false, errorCode: 'NO_GROUP', message: '請先在 LINE 群組中啟用機器人' };
+  }
+  if (grpRes.status === 'NEED_SELECT') {
+    return { ok: true, needSelectGroup: true, groups: grpRes.groups };
+  }
+  return { ok: true, groupId: grpRes.groupId, groups: grpRes.groups };
+}
 
-  const user = ensureUserRegistered(groupId, userId, displayName);
+function requireActiveGroupMember(groupId, userId) {
+  const user = getUser(groupId, userId);
+  if (!user || user.status !== 'active') {
+    throw new Error('尚未偵測到您的群組成員資格，請先在 LINE 群組發言完成綁定。');
+  }
+  return user;
+}
+
+function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
+  const user = requireActiveGroupMember(groupId, userId);
   const hasStudent = !!getGroupStudent(groupId);
   const config = getScheduleConfig(groupId);
   const todayStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd');
@@ -94,13 +118,22 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump) {
   const exportTextWithOpen = generateFormattedMonthTextFromRows(data, groupId, targetMonth, true, config, userTagMap);
   const exportTextBookedOnly = generateFormattedMonthTextFromRows(data, groupId, targetMonth, false, config, userTagMap);
 
+  const currentUser = {
+    userId: user.userId,
+    displayName: user.displayName,
+    role: user.role,
+    avatarEmoji: user.avatarEmoji || ''
+  };
+
   return {
+    activeGroupId: groupId,
+    groups: grp.groups,
+    currentUser: currentUser,
     user: {
       userId: user.userId,
       displayName: user.displayName,
       role: user.role,
-      avatarEmoji: user.avatarEmoji || '',
-      deviceAuthToken: signDeviceCredential(groupId, user.userId)
+      avatarEmoji: user.avatarEmoji || ''
     },
     hasStudent,
     trainers: groupUsers.filter(u => u.role === 'trainer'),
@@ -129,8 +162,12 @@ function saveUndoSnapshot(groupId, userId, label, slotEntries) {
 }
 
 function apiUndoScheduleAction(groupId, userId, undoId, monthStr, silentPush) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
   const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
     if (!undoId) throw new Error('已超過復原時限或無可復原的操作。');
     const cache = CacheService.getScriptCache();
@@ -140,7 +177,11 @@ function apiUndoScheduleAction(groupId, userId, undoId, monthStr, silentPush) {
     const snap = JSON.parse(raw);
     if (snap.groupId !== groupId) throw new Error('群組不符，無法執行復原。');
 
-    const user = ensureUserRegistered(groupId, userId);
+    const user = requireActiveGroupMember(groupId, userId);
+    if (snap.userId !== user.userId && user.role !== 'student') {
+      throw new Error('僅限原操作者或學生管理員可復原此操作。');
+    }
+
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
     const data = sheet.getDataRange().getValues();
     const numCols = Math.max(10, sheet.getLastColumn());
@@ -207,10 +248,14 @@ function apiUndoScheduleAction(groupId, userId, undoId, monthStr, silentPush) {
 }
 
 function apiSaveMyEmoji(groupId, userId, displayName, emoji, currentMonthStr) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
   const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
-    const user = ensureUserRegistered(groupId, userId, displayName);
+    const user = requireActiveGroupMember(groupId, userId);
     const cleanEmoji = String(emoji || '').trim();
 
     if (cleanEmoji.length > 8) {
@@ -227,11 +272,18 @@ function apiSaveMyEmoji(groupId, userId, displayName, emoji, currentMonthStr) {
 
     const uSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
     const uData = uSheet.getDataRange().getValues();
+    const uNumCols = Math.max(7, uSheet.getLastColumn());
+    let updated = false;
     for (let i = 1; i < uData.length; i++) {
+      while (uData[i].length < uNumCols) uData[i].push('');
       if (uData[i][0] === groupId && uData[i][1] === userId) {
-        uSheet.getRange(i + 1, 7).setValue(cleanEmoji);
+        uData[i][6] = cleanEmoji;
+        updated = true;
         break;
       }
+    }
+    if (updated) {
+      uSheet.getRange(1, 1, uData.length, uNumCols).setValues(uData);
     }
     invalidateUserCache(groupId);
 
@@ -242,11 +294,15 @@ function apiSaveMyEmoji(groupId, userId, displayName, emoji, currentMonthStr) {
 }
 
 function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, dailyMax, changes, notifyGroup, silentPush) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
   const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
-    const user = getUser(groupId, userId);
-    if (!user || user.role !== 'student') throw new Error('僅限學生管理員可修改開放與禁排時段');
+    const user = requireActiveGroupMember(groupId, userId);
+    if (user.role !== 'student') throw new Error('僅限學生管理員可修改開放與禁排時段');
 
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
     const data = sheet.getDataRange().getValues();
@@ -304,9 +360,7 @@ function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, 
       updateDailyMax(groupId, targetDailyMax);
     }
     if (weeklyOverrides && typeof weeklyOverrides === 'object') {
-      Object.keys(weeklyOverrides).forEach(wkStart => {
-        upsertWeeklyMax(groupId, wkStart, Number(weeklyOverrides[wkStart]));
-      });
+      batchUpsertWeeklyMax(groupId, weeklyOverrides);
     }
 
     const cancelledBookings = [];
@@ -402,11 +456,15 @@ function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, 
 }
 
 function apiSaveScheduleSettings(groupId, userId, startHour, endHour, defaultWeeklyMax, dailyMax, trainerEmojis, currentMonthStr) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
   const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
-    const user = getUser(groupId, userId);
-    if (!user || user.role !== 'student') throw new Error('僅限學生管理員可修改排課設定');
+    const user = requireActiveGroupMember(groupId, userId);
+    if (user.role !== 'student') throw new Error('僅限學生管理員可修改排課設定');
 
     const sH = Math.max(0, Math.min(23, Number(startHour)));
     const eH = Math.max(sH, Math.min(23, Number(endHour)));
@@ -444,6 +502,7 @@ function apiSaveScheduleSettings(groupId, userId, startHour, endHour, defaultWee
     if (trainerEmojis && typeof trainerEmojis === 'object') {
       const uSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
       const uData = uSheet.getDataRange().getValues();
+      const uNumCols = Math.max(7, uSheet.getLastColumn());
       const usedSet = new Set();
       Object.keys(trainerEmojis).forEach(uid => {
         const em = String(trainerEmojis[uid] || '').trim();
@@ -453,11 +512,17 @@ function apiSaveScheduleSettings(groupId, userId, startHour, endHour, defaultWee
         }
       });
 
+      let emojiChanged = false;
       for (let i = 1; i < uData.length; i++) {
+        while (uData[i].length < uNumCols) uData[i].push('');
         if (uData[i][0] === groupId && trainerEmojis[uData[i][1]] !== undefined) {
           const cleanEmoji = String(trainerEmojis[uData[i][1]] || '').trim();
-          uSheet.getRange(i + 1, 7).setValue(cleanEmoji);
+          uData[i][6] = cleanEmoji;
+          emojiChanged = true;
         }
+      }
+      if (emojiChanged) {
+        uSheet.getRange(1, 1, uData.length, uNumCols).setValues(uData);
       }
       invalidateUserCache(groupId);
     }
@@ -469,10 +534,14 @@ function apiSaveScheduleSettings(groupId, userId, startHour, endHour, defaultWee
 }
 
 function apiBookSlot(groupId, userId, displayName, monthStr, dateStr, hour, silentPush) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
   const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
-    const user = ensureUserRegistered(groupId, userId, displayName);
+    const user = requireActiveGroupMember(groupId, userId);
     const config = getScheduleConfig(groupId);
     const weekStartStr = getSundayStr(parseYmd(dateStr));
     const weeklyMax = getWeeklyMax(groupId, weekStartStr, config.defaultWeeklyMax);
@@ -555,10 +624,14 @@ function apiBookSlot(groupId, userId, displayName, monthStr, dateStr, hour, sile
 }
 
 function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDateStr, oldHour, newDateStr, newHour, silentPush) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
   const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
-    const user = ensureUserRegistered(groupId, userId, displayName);
+    const user = requireActiveGroupMember(groupId, userId);
     const config = getScheduleConfig(groupId);
     const targetWeekStart = getSundayStr(parseYmd(newDateStr || oldDateStr));
     const weeklyMax = getWeeklyMax(groupId, targetWeekStart, config.defaultWeeklyMax);
@@ -803,11 +876,15 @@ function generateFormattedMonthTextFromRows(data, groupId, monthStr, includeOpen
 }
 
 function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRun, silentPush) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
   const lock = LockService.getScriptLock();
-  lock.waitLock(15000);
+  if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
-    const user = getUser(groupId, userId);
-    if (!user || user.role !== 'student') throw new Error('僅限學生管理員可執行課表匯入');
+    const user = requireActiveGroupMember(groupId, userId);
+    if (user.role !== 'student') throw new Error('僅限學生管理員可執行課表匯入');
 
     const text = String(rawText || '').trim();
     if (!text) throw new Error('請貼上要匯入的課表文字');

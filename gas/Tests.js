@@ -3,9 +3,12 @@
 // ==========================================
 function runSelfTests() {
   const TEST_GID = 'TEST_GROUP_SELF_CHECK';
+  const TEST_GID_2 = 'TEST_GROUP_SELF_CHECK_B';
   const STU_ID = 'U_TEST_STU';
   const TR1_ID = 'U_TEST_TR1';
   const TR2_ID = 'U_TEST_TR2';
+  const MULTI_UID = 'U_TEST_MULTI_GRP';
+  const NO_GRP_UID = 'U_TEST_NO_GRP';
 
   function assert(cond, msg) {
     if (!cond) throw new Error('ASSERT FAILED: ' + msg);
@@ -23,6 +26,9 @@ function runSelfTests() {
 
   initSheets();
   cleanupGroupData(TEST_GID);
+  cleanupGroupData(TEST_GID_2);
+  clearUserPreferredGroup(MULTI_UID);
+  clearUserPreferredGroup(NO_GRP_UID);
 
   try {
     ensureDefaultCourses(TEST_GID);
@@ -104,14 +110,62 @@ function runSelfTests() {
     bal = getBalances(TEST_GID);
     assert(bal['重訓'] === 0 && bal['未分配'] === 5, '8. VOID 沖銷後餘額應精準還原');
 
-    Logger.log('🎉 ALL 8 SELF-TESTS PASSED!');
+    // 測試 9：多群組解析與綁定測試（0 群組、單群組自動綁定、多群組 NEED_SELECT 與快取切換）
+    const res0 = resolveActiveGroupForUser(NO_GRP_UID);
+    assert(res0.status === 'NO_GROUP', '9. 無群組使用者應回傳 NO_GROUP');
+
+    upsertUser(TEST_GID, MULTI_UID, '跨群測試教練', 'trainer', 'active', true);
+    const res1 = resolveActiveGroupForUser(MULTI_UID);
+    assert(res1.status === 'OK' && res1.groupId === TEST_GID, '9. 單群組使用者應自動綁定唯一群組');
+
+    upsertUser(TEST_GID_2, MULTI_UID, '跨群測試教練', 'student', 'active', true);
+    clearUserPreferredGroup(MULTI_UID);
+    const resMultiNoCache = resolveActiveGroupForUser(MULTI_UID);
+    assert(resMultiNoCache.status === 'NEED_SELECT' && resMultiNoCache.groups.length === 2, '9. 多群組且無快取時應回傳 NEED_SELECT');
+
+    const resRequested = resolveActiveGroupForUser(MULTI_UID, TEST_GID_2);
+    assert(resRequested.status === 'OK' && resRequested.groupId === TEST_GID_2, '9. 指定有效 groupId 應綁定並寫入快取');
+
+    const resCached = resolveActiveGroupForUser(MULTI_UID);
+    assert(resCached.status === 'OK' && resCached.groupId === TEST_GID_2, '9. 應從快取自動解析最近選定的群組');
+
+    setUserPreferredGroup(MULTI_UID, TEST_GID);
+    const resSwitched = resolveActiveGroupForUser(MULTI_UID);
+    assert(resSwitched.status === 'OK' && resSwitched.groupId === TEST_GID, '9. 切換偏好群組後應立即生效');
+
+    markUserLeft(TEST_GID_2, MULTI_UID);
+    const leftFiltered = getUserActiveGroups(MULTI_UID);
+    assert(leftFiltered.length === 1 && leftFiltered[0].groupId === TEST_GID, '9. 已離開的群組不應出現在作用中清單');
+
+    // 測試 10：群組與私訊路由分流測試（群組僅回入口卡片、非關鍵字靜默、doGet 零模板依賴）
+    const groupManageReplies = resolveGroupTextReply(TEST_GID, '管理');
+    assert(groupManageReplies.length === 1 && groupManageReplies[0].type === 'flex', '10. 群組輸入「管理」應僅回傳 1 張 Flex 入口卡片');
+    const portalJson = JSON.stringify(groupManageReplies[0]);
+    assert(portalJson.indexOf('課程排程與堂數小幫手') !== -1, '10. 群組入口卡標題應為「課程排程與堂數小幫手」');
+    assert(portalJson.indexOf('sub_adjust') === -1 && portalJson.indexOf('sub_status') === -1, '10. 群組回覆不可展開複雜操作面板');
+
+    const groupNoiseReplies = resolveGroupTextReply(TEST_GID, '今天練背好累');
+    assert(groupNoiseReplies.length === 0, '10. 群組一般對話不應觸發機器人回覆');
+
+    const groupPbReplies = resolveGroupPostbackReply();
+    assert(groupPbReplies.length === 1 && groupPbReplies[0].type === 'text', '10. 群組內點擊舊版卡片應回覆簡短私訊引導文字');
+
+    const getOutput = doGet({});
+    const htmlContent = getOutput.getContent();
+    assert(htmlContent.indexOf('請透過 LINE 開啟新版月曆') !== -1, '10. doGet 應回傳新版 LIFF 導引頁');
+    assert(htmlContent.indexOf('<?!=') === -1 && htmlContent.indexOf('sessionJson') === -1, '10. doGet 不得再依賴舊版 Calendar.html 模板變數');
+
+    Logger.log('🎉 ALL 10 SELF-TESTS PASSED!');
   } finally {
     cleanupGroupData(TEST_GID);
+    cleanupGroupData(TEST_GID_2);
+    clearUserPreferredGroup(MULTI_UID);
+    clearUserPreferredGroup(NO_GRP_UID);
     const logSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.LOGS);
     if (logSheet) {
       const lData = logSheet.getDataRange().getValues();
       for (let i = lData.length - 1; i >= 1; i--) {
-        if (lData[i][1] === TEST_GID) logSheet.deleteRow(i + 1);
+        if (lData[i][1] === TEST_GID || lData[i][1] === TEST_GID_2) logSheet.deleteRow(i + 1);
       }
     }
     Logger.log('🧹 測試群組資料已全部自動清除完畢。');

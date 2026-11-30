@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <title>課程排課月曆</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+  <script src="./config.js"></script>
+</head>
+<body>
+  <div id="loading" class="loading">
+    <div class="spinner" id="loadingSpinner"></div>
+    <div id="loadingTitle" class="loading-title">⏳ 載入排課月曆中...</div>
+    <div id="loadingSub" class="loading-sub">正在透過 LINE 驗證您的身分</div>
+  </div>
+
+  <div class="topbar">
+    <div class="topbar-row">
+      <div class="title">📅 課程排課月曆</div>
+      <div class="topbar-actions">
+        <button id="btnSwitchGroup" class="btn-group-switch" style="display:none;" onclick="openGroupSelectModal()">🔀 切換群組</button>
+        <button id="btnRolePreview" class="btn-preview" style="display:none;" onclick="togglePreviewRole()">🔄 教練視角</button>
+        <div id="roleBadge" class="badge">載入中</div>
+      </div>
+    </div>
+    <div class="tabs">
+      <button id="tabOverview" class="tab-btn" onclick="switchTab('overview')">📋 排課清單</button>
+      <button id="tabCalendar" class="tab-btn active" onclick="switchTab('calendar')">🗓️ 月曆視圖</button>
+    </div>
+    <div class="month-nav">
+      <button onclick="shiftMonth(-1)">◀ 上月</button>
+      <div id="monthLabel" class="month-label">---- 年 -- 月</div>
+      <button onclick="shiftMonth(1)">下月 ▶</button>
+    </div>
+  </div>
+
+  <!-- 頂部一鍵復原浮動條 -->
+  <div id="undoBanner" class="undo-banner">
+    <span id="undoText">✅ 已完成操作</span>
+    <button id="btnUndo" onclick="execUndo()">↩️ 復原</button>
+  </div>
+
+  <!-- 學生管理員控制列 -->
+  <div id="studentControls" class="control-bar" style="display:none;">
+    <div class="stepper">
+      單日上限
+      <button onclick="adjDailyMax(-1)">-</button>
+      <span id="dailyMaxVal" class="val">2</span>
+      <button onclick="adjDailyMax(1)">+</button>
+    </div>
+    <div class="btn-row">
+      <button class="btn-sm accent" onclick="openExportModal()">📋 匯出</button>
+      <button class="btn-sm accent" onclick="openImportModal()">📥 匯入</button>
+      <button class="btn-sm" onclick="openSettingsModal()">⚙️ 設定</button>
+    </div>
+    <div class="hint-bar">💡 點日期設定時段（預設全禁排；🟢數字=可排時段、藍底=已排/總開放）</div>
+  </div>
+
+  <!-- 教練極簡控制列（含自訂代表符號） -->
+  <div id="trainerControls" class="control-bar" style="display:none;">
+    <div class="trainer-hint">點一下「🟢 待認領」直接預約</div>
+    <div class="btn-row">
+      <button class="btn-sm teal" onclick="openMyEmojiModal()">🎨 我的符號</button>
+      <button class="btn-sm accent" onclick="openExportModal()">📋 匯出文字</button>
+    </div>
+  </div>
+
+  <!-- 改期模式橫幅 -->
+  <div id="rescheduleBanner" class="banner">
+    <span id="rescheduleText">🔄 改期中：請點選另一個「🟢 待認領」時段</span>
+    <button onclick="cancelRescheduleMode()">取消</button>
+  </div>
+
+  <!-- 分頁 1：排課清單 -->
+  <div id="viewOverview" class="overview-wrap" style="display:none;"></div>
+
+  <!-- 分頁 2：整月月曆格子（日一二三四五六） -->
+  <div id="viewCalendar" class="month-wrap">
+    <div class="dow-header">
+      <div>日</div><div>一</div><div>二</div><div>三</div><div>四</div><div>五</div><div>六</div>
+    </div>
+    <div id="calGrid" class="cal-grid"></div>
+  </div>
+
+  <!-- 學生底部儲存列 -->
+  <div id="studentBottomBar" class="bottom-bar" style="display:none;">
+    <button id="btnSaveOnly" class="btn-secondary" onclick="saveStudentMonth(false)">💾 僅儲存</button>
+    <button id="btnSaveNotify" class="btn-primary" onclick="saveStudentMonth(true)">📢 儲存並通知教練</button>
+  </div>
+
+  <!-- 單日時段抽屜 -->
+  <div id="dayModalBg" class="modal-bg" onclick="closeModals(event)">
+    <div class="modal" onclick="event.stopPropagation()">
+      <h3 id="dModalTitle">--/-- (--)</h3>
+      <p id="dModalSub"></p>
+      <div id="weekRuleBox" class="week-rule-box" style="display:none;">
+        <span class="week-rule-label">該週堂數上限</span>
+        <div class="stepper">
+          <button onclick="adjSelectedWeekMax(-1)">-</button>
+          <span id="selWeekMaxVal" class="val">5</span>
+          <button onclick="adjSelectedWeekMax(1)">+</button>
+        </div>
+      </div>
+      <div id="daySlotList" class="slot-list"></div>
+      <div class="modal-actions">
+        <button class="btn-primary" onclick="closeModalById('dayModalBg')">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 教練已預約管理抽屜 -->
+  <div id="coachModalBg" class="modal-bg" onclick="closeModals(event)">
+    <div class="modal" onclick="event.stopPropagation()">
+      <h3 id="cModalTitle">管理已排時段</h3>
+      <p id="cModalDesc">您可以一鍵換到其他開放空檔，或取消釋出額度：</p>
+      <div id="cModalActions" class="modal-actions"></div>
+    </div>
+  </div>
+
+  <!-- 教練自訂代表符號抽屜 -->
+  <div id="myEmojiModalBg" class="modal-bg" onclick="closeModals(event)">
+    <div class="modal" onclick="event.stopPropagation()">
+      <h3>🎨 設定我的代表符號</h3>
+      <p>設定後，月曆格子、現況卡片與匯出文字都會自動顯示你的專屬符號：</p>
+      <div class="row-input">
+        <span>目前代表符號</span>
+        <input type="text" id="myEmojiInput" placeholder="如 🧚‍♀️" maxlength="8" />
+      </div>
+      <div class="sub-hint">點擊下方快速填入，或直接用手機鍵盤輸入任何 Emoji：</div>
+      <div class="emoji-presets">
+        <span class="emoji-chip" onclick="pickPresetEmoji('🧚‍♀️')">🧚‍♀️</span>
+        <span class="emoji-chip" onclick="pickPresetEmoji('🐯')">🐯</span>
+        <span class="emoji-chip" onclick="pickPresetEmoji('👻')">👻</span>
+        <span class="emoji-chip" onclick="pickPresetEmoji('🦁')">🦁</span>
+        <span class="emoji-chip" onclick="pickPresetEmoji('🦊')">🦊</span>
+        <span class="emoji-chip" onclick="pickPresetEmoji('🐻')">🐻</span>
+        <span class="emoji-chip" onclick="pickPresetEmoji('⚡')">⚡</span>
+        <span class="emoji-chip" onclick="pickPresetEmoji('🔥')">🔥</span>
+      </div>
+      <div class="modal-actions">
+        <button id="btnSaveMyEmoji" class="btn-primary" onclick="submitMyEmoji()">✅ 儲存我的符號</button>
+        <button class="btn-cancel" onclick="closeModalById('myEmojiModalBg')">關閉</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 學生設定抽屜 -->
+  <div id="settingsModalBg" class="modal-bg" onclick="closeModals(event)">
+    <div class="modal" onclick="event.stopPropagation()">
+      <h3>⚙️ 排課設定與教練符號</h3>
+      <p>設定每日顯示時段、預設上限，以及每位教練的代表符號：</p>
+      <div class="row-input">
+        <span>每日開始時間</span>
+        <select id="selStartHour"></select>
+      </div>
+      <div class="row-input">
+        <span>每日結束時間</span>
+        <select id="selEndHour"></select>
+      </div>
+      <div class="row-input">
+        <span>預設每週上限（堂）</span>
+        <select id="selDefWeekly"></select>
+      </div>
+      <div class="row-input">
+        <span>預設單日上限（堂）</span>
+        <select id="selDefDaily"></select>
+      </div>
+      <div class="section-divider">教練代表符號列表：</div>
+      <div id="trainerEmojiList"></div>
+      <div class="modal-actions modal-actions-top">
+        <button id="btnSubmitSettings" class="btn-primary" onclick="submitSettings()">儲存設定</button>
+        <button class="btn-cancel" onclick="closeModalById('settingsModalBg')">關閉</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 雙模式純文字匯出視窗 -->
+  <div id="exportModalBg" class="modal-bg" onclick="closeModals(event)">
+    <div class="modal" onclick="event.stopPropagation()">
+      <h3>📋 複製純文字課表</h3>
+      <div class="seg-tabs">
+        <button id="expTabOpen" class="seg-btn active" onclick="switchExportMode('withOpen')">🟢 含待認領空檔（編輯用）</button>
+        <button id="expTabBooked" class="seg-btn" onclick="switchExportMode('bookedOnly')">✅ 僅已排定課程（純淨版）</button>
+      </div>
+      <p id="exportHint">包含尚未認領的「🟢」空檔，方便教練複製修改後貼回匯入：</p>
+      <textarea id="exportTextarea" class="io-box" readonly></textarea>
+      <div class="modal-actions">
+        <button id="btnCopyExport" class="btn-primary" onclick="copyExportText()">📄 一鍵複製此版本文字</button>
+        <button class="btn-cancel" onclick="closeModalById('exportModalBg')">關閉</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 匯入純文字視窗 -->
+  <div id="importModalBg" class="modal-bg" onclick="closeModals(event)">
+    <div class="modal" onclick="event.stopPropagation()">
+      <h3>📥 匯入編輯後的課表文字</h3>
+      <p>貼上教練修改後的文字，系統會先檢查禁排、上限與撞期，<strong>有任何衝突皆不會寫入</strong>：</p>
+      <textarea id="importTextarea" class="io-box" placeholder="請在此貼上課表文字..."></textarea>
+      <div id="importErrBox" class="err-box"></div>
+      <div id="importWarnBox" class="warn-box"></div>
+      <div id="importOkBox" class="ok-box"></div>
+      <div class="modal-actions">
+        <button id="btnImportDryRun" class="btn-secondary" onclick="runImportText(true)">🔍 1. 先檢查有無衝突</button>
+        <button id="btnImportCommit" class="btn-primary" onclick="runImportText(false)">✅ 2. 確認無衝突並匯入</button>
+        <button class="btn-cancel" onclick="closeModalById('importModalBg')">關閉</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 多群組選擇器 Modal -->
+  <div id="groupSelectModalBg" class="modal-bg" onclick="closeGroupSelectBackdrop(event)">
+    <div class="modal" onclick="event.stopPropagation()">
+      <h3>🔀 選擇訓練群組</h3>
+      <p>偵測到您同時參與多個訓練群組，請點選要檢視與操作的群組：</p>
+      <div id="groupSelectList" class="group-list"></div>
+      <div class="modal-actions modal-actions-top" id="groupSelectCloseWrap" style="display:none;">
+        <button class="btn-cancel" onclick="closeModalById('groupSelectModalBg')">關閉</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

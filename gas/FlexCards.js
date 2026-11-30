@@ -1,5 +1,146 @@
 // ==========================================
-// 9. 多週橫向滑動輪播（Carousel）現況卡片
+// 9. Flex Message 安全文字處理與群組入口／群組選擇器卡片
+// ==========================================
+function safeFlexText(value, fallback) {
+  const s = String(value === undefined || value === null ? '' : value).trim();
+  return s || (fallback || '-');
+}
+
+function buildGroupPortalCard(groupId) {
+  const liffId = getLiffId();
+  const liffUrl = liffId
+    ? `https://liff.line.me/${liffId}?groupId=${encodeURIComponent(groupId || '')}`
+    : (getWebAppExecUrl() ? `${getWebAppExecUrl()}?groupId=${encodeURIComponent(groupId || '')}` : 'https://liff.line.me/');
+
+  const basicId = getBotBasicId();
+  const oaUrl = basicId
+    ? `https://line.me/R/oaMessage/${encodeURIComponent(basicId)}/?${encodeURIComponent('選單')}`
+    : 'https://line.me/R/oaMessage/@line/?%E9%81%B8%E5%96%AE';
+
+  return {
+    type: 'flex',
+    altText: '課程排程與堂數小幫手',
+    contents: {
+      type: 'bubble',
+      header: {
+        type: 'box',
+        layout: 'vertical',
+        backgroundColor: '#1E293B',
+        paddingAll: '14px',
+        contents: [
+          { type: 'text', text: '🏋️ 課程排程與堂數小幫手', weight: 'bold', color: '#FFFFFF', size: 'md' }
+        ]
+      },
+      body: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'sm',
+        paddingAll: '14px',
+        contents: [
+          {
+            type: 'text',
+            text: '請選擇下方功能（為避免群組洗版，扣課、查詢餘額與個人設定請使用一對一私訊）：',
+            size: 'xs',
+            color: '#475569',
+            wrap: true
+          }
+        ]
+      },
+      footer: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'sm',
+        paddingAll: '12px',
+        contents: [
+          {
+            type: 'button',
+            style: 'primary',
+            color: '#0369A1',
+            height: 'sm',
+            action: {
+              type: 'uri',
+              label: '📅 開啟排課月曆',
+              uri: liffUrl
+            }
+          },
+          {
+            type: 'button',
+            style: 'secondary',
+            height: 'sm',
+            action: {
+              type: 'uri',
+              label: '💬 私訊操作（扣課／查詢／設定）',
+              uri: oaUrl
+            }
+          }
+        ]
+      }
+    }
+  };
+}
+
+function buildGroupSelectorCard(groups) {
+  const list = Array.isArray(groups) ? groups.slice(0, 10) : [];
+  const buttons = list.length > 0
+    ? list.map(g => {
+      const roleLabel = g.role === 'student' ? '學生' : '教練';
+      const label = safeFlexText(`${g.groupName || '訓練群組'} (${roleLabel})`, '選擇群組').slice(0, 20);
+      return {
+        type: 'button',
+        style: 'primary',
+        color: '#0F766E',
+        height: 'sm',
+        action: {
+          type: 'postback',
+          label: label,
+          data: `action=switch_group&groupId=${encodeURIComponent(g.groupId)}`
+        }
+      };
+    })
+    : [{
+      type: 'text',
+      text: '目前沒有可用的訓練群組，請先在群組發送任一訊息完成綁定。',
+      size: 'xs',
+      color: '#64748B',
+      wrap: true
+    }];
+
+  return {
+    type: 'flex',
+    altText: '請選擇要操作的訓練群組',
+    contents: {
+      type: 'bubble',
+      header: {
+        type: 'box',
+        layout: 'vertical',
+        backgroundColor: '#1E293B',
+        paddingAll: '12px',
+        contents: [
+          { type: 'text', text: '🔀 選擇訓練群組', weight: 'bold', color: '#FFFFFF', size: 'md' }
+        ]
+      },
+      body: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'sm',
+        paddingAll: '12px',
+        contents: [
+          { type: 'text', text: '偵測到您加入多個訓練群組，請選擇本次要操作的群組：', size: 'xs', color: '#475569', wrap: true }
+        ]
+      },
+      footer: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'sm',
+        paddingAll: '12px',
+        contents: buttons
+      }
+    }
+  };
+}
+
+// ==========================================
+// 多週橫向滑動輪播（Carousel）現況卡片
 // ==========================================
 function buildScheduleOverviewCarousel(groupId, userId) {
   const todayStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd');
@@ -30,7 +171,7 @@ function buildScheduleOverviewCarousel(groupId, userId) {
   }
 
   const activeDates = Object.keys(byDate).sort();
-  const calUrl = (groupId && userId) ? buildPersonalCalendarUrl(groupId, userId, 'calendar') : '';
+  const calUrl = buildLiffCalendarUrl(groupId);
 
   if (activeDates.length === 0) {
     return {
@@ -80,11 +221,14 @@ function buildScheduleOverviewCarousel(groupId, userId) {
     wg.dates.forEach((dStr, idx) => {
       if (idx > 0) bodyItems.push({ type: 'separator', margin: 'sm' });
       const items = byDate[dStr].sort((a, b) => a.hour - b.hour);
-      const slotText = items.map(it => it.status === 'BOOKED' ? `${padHour(it.hour)} ${it.tag}` : `${padHour(it.hour)} 🟢`).join('｜');
+      const slotText = safeFlexText(
+        items.map(it => it.status === 'BOOKED' ? `${padHour(it.hour)} ${safeFlexText(it.tag, '已排')}` : `${padHour(it.hour)} 🟢`).join('｜'),
+        '-'
+      );
 
       bodyItems.push({
         type: 'text',
-        text: `${formatShortDate(dStr)}`,
+        text: safeFlexText(formatShortDate(dStr), '-'),
         weight: 'bold',
         size: 'xs',
         color: '#0F172A',
@@ -111,7 +255,7 @@ function buildScheduleOverviewCarousel(groupId, userId) {
         backgroundColor: '#0369A1',
         paddingAll: '10px',
         contents: [
-          { type: 'text', text: `📋 ${formatShortDate(wg.weekStart)}～${formatShortDate(weekEnd)}`, weight: 'bold', color: '#FFFFFF', size: 'xs' }
+          { type: 'text', text: safeFlexText(`📋 ${formatShortDate(wg.weekStart)}～${formatShortDate(weekEnd)}`, '📋 排課現況'), weight: 'bold', color: '#FFFFFF', size: 'xs' }
         ]
       },
       body: {
@@ -155,7 +299,7 @@ function buildScheduleOverviewCarousel(groupId, userId) {
 }
 
 function pushCompactTextToGroup(groupId, text) {
-  pushMessages(groupId, [{ type: 'text', text: text }]);
+  pushMessages(groupId, [{ type: 'text', text: safeFlexText(text, '通知') }]);
 }
 
 // ==========================================
@@ -173,7 +317,7 @@ function buildWelcomeCard() {
         spacing: 'sm',
         contents: [
           { type: 'text', text: '🏋️ 課程管理系統已就緒', weight: 'bold', size: 'md', color: '#0F172A' },
-          { type: 'text', text: '請先點選您的身分（綁定後輸入「管理」即可開啟面板）：', wrap: true, size: 'xs', color: '#475569' }
+          { type: 'text', text: '請先點選您的身分（綁定後隨時輸入「選單」或「管理」即可開啟面板）：', wrap: true, size: 'xs', color: '#475569' }
         ]
       },
       footer: {
@@ -220,17 +364,27 @@ function buildHubCard(groupId, userId, status) {
     { type: 'text', text: '🎛️ 課程管理面板', weight: 'bold', color: '#FFFFFF', size: 'md' }
   ];
   if (status && status.text) {
-    headerContents.push({ type: 'text', text: status.text, size: 'xs', color: '#CBD5E1', wrap: true, margin: 'xs' });
+    headerContents.push({ type: 'text', text: safeFlexText(status.text, '-'), size: 'xs', color: '#CBD5E1', wrap: true, margin: 'xs' });
   }
 
-  const calendarBtn = {
-    type: 'button',
-    style: 'primary',
-    color: '#0369A1',
-    height: 'sm',
-    flex: 1,
-    action: { type: 'postback', label: '📅 月曆', data: 'action=open_calendar&view=calendar' }
-  };
+  const liffCalUrl = buildLiffCalendarUrl(groupId);
+  const calendarBtn = liffCalUrl
+    ? {
+      type: 'button',
+      style: 'primary',
+      color: '#0369A1',
+      height: 'sm',
+      flex: 1,
+      action: { type: 'uri', label: '📅 月曆', uri: liffCalUrl }
+    }
+    : {
+      type: 'button',
+      style: 'primary',
+      color: '#0369A1',
+      height: 'sm',
+      flex: 1,
+      action: { type: 'postback', label: '📅 月曆', data: 'action=open_calendar&view=calendar' }
+    };
 
   const footerRows = [];
 
@@ -319,7 +473,7 @@ function buildTodayDeductPickerCard(groupId, scheduleId) {
       spacing: 'sm',
       margin: idx === 0 ? 'none' : 'md',
       contents: [
-        { type: 'text', text: c.courseName, size: 'md', weight: 'bold', color: '#1E293B', flex: 3 },
+        { type: 'text', text: safeFlexText(c.courseName, '課程'), size: 'md', weight: 'bold', color: '#1E293B', flex: 3 },
         { type: 'text', text: `剩 ${bal} 堂`, size: 'sm', weight: 'bold', align: 'end', color: isLow ? '#DC2626' : '#475569', flex: 3 },
         {
           type: 'button',
@@ -329,7 +483,7 @@ function buildTodayDeductPickerCard(groupId, scheduleId) {
           flex: 3,
           action: {
             type: 'postback',
-            label: `${c.courseName} -1`,
+            label: `${safeFlexText(c.courseName, '課程')} -1`.slice(0, 20),
             data: `action=delta&course=${encodeURIComponent(c.courseName)}&val=-1${schedParam}`
           }
         }
@@ -337,11 +491,15 @@ function buildTodayDeductPickerCard(groupId, scheduleId) {
     };
   });
 
+  if (courseRows.length === 0) {
+    courseRows.push({ type: 'text', text: '目前尚無可扣課專項', size: 'xs', color: '#64748B' });
+  }
+
   if (poolCourse) {
     courseRows.push({ type: 'separator', margin: 'md' });
     courseRows.push({
       type: 'text',
-      text: `💡 ${poolCourse}通用池目前剩餘：${poolBal} 堂`,
+      text: `💡 ${safeFlexText(poolCourse, '未分配')}通用池目前剩餘：${poolBal} 堂`,
       size: 'xs',
       color: '#64748B',
       margin: 'sm'
@@ -375,9 +533,11 @@ function buildTodayDeductPickerCard(groupId, scheduleId) {
 }
 
 function buildDirectCalendarLinkCard(displayName, calUrl) {
+  const safeName = safeFlexText(displayName, '您');
+  const safeUrl = calUrl || 'https://liff.line.me/';
   return {
     type: 'flex',
-    altText: `開啟 ${displayName} 的排課月曆`,
+    altText: `開啟 ${safeName} 的排課月曆`,
     contents: {
       type: 'bubble',
       body: {
@@ -386,8 +546,8 @@ function buildDirectCalendarLinkCard(displayName, calUrl) {
         spacing: 'xs',
         paddingAll: '12px',
         contents: [
-          { type: 'text', text: `📅 ${displayName} 的專屬月曆`, weight: 'bold', size: 'sm', color: '#0F172A' },
-          { type: 'text', text: '點下方按鈕進入（首次開啟後手機將自動記住您的身分）：', size: 'xs', color: '#64748B', wrap: true }
+          { type: 'text', text: `📅 ${safeName} 的排課月曆`, weight: 'bold', size: 'sm', color: '#0F172A' },
+          { type: 'text', text: '點擊下方按鈕透過 LINE LIFF 安全開啟新版月曆：', size: 'xs', color: '#64748B', wrap: true }
         ]
       },
       footer: {
@@ -395,7 +555,7 @@ function buildDirectCalendarLinkCard(displayName, calUrl) {
         layout: 'vertical',
         paddingAll: '10px',
         contents: [
-          { type: 'button', style: 'primary', color: '#0369A1', height: 'sm', action: { type: 'uri', label: '開啟月曆', uri: calUrl } }
+          { type: 'button', style: 'primary', color: '#0369A1', height: 'sm', action: { type: 'uri', label: '開啟排課月曆', uri: safeUrl } }
         ]
       }
     }
@@ -410,7 +570,7 @@ function buildStatusSubPanel(groupId, status) {
     { type: 'text', text: '📊 目前剩餘堂數', weight: 'bold', color: '#FFFFFF', size: 'md' }
   ];
   if (status && status.text) {
-    headerContents.push({ type: 'text', text: status.text, size: 'xs', color: '#CBD5E1', wrap: true, margin: 'xs' });
+    headerContents.push({ type: 'text', text: safeFlexText(status.text, '-'), size: 'xs', color: '#CBD5E1', wrap: true, margin: 'xs' });
   }
 
   const rows = courses.map((c, idx) => {
@@ -421,11 +581,15 @@ function buildStatusSubPanel(groupId, status) {
       layout: 'horizontal',
       margin: idx === 0 ? 'none' : 'md',
       contents: [
-        { type: 'text', text: c.courseName, size: 'md', weight: 'bold', color: '#1E293B', flex: 3 },
+        { type: 'text', text: safeFlexText(c.courseName, '課程'), size: 'md', weight: 'bold', color: '#1E293B', flex: 3 },
         { type: 'text', text: `${bal} 堂${isLow ? ' ⚠️' : ''}`, size: 'md', weight: 'bold', align: 'end', color: isLow ? '#DC2626' : '#0F172A', flex: 2 }
       ]
     };
   });
+
+  if (rows.length === 0) {
+    rows.push({ type: 'text', text: '目前尚無課程資料', size: 'xs', color: '#64748B' });
+  }
 
   return {
     type: 'flex',
@@ -466,7 +630,7 @@ function buildAdjustSubPanel(groupId, status) {
       spacing: 'sm',
       margin: 'xs',
       contents: [
-        { type: 'text', text: status.text, size: 'xs', color: '#E2E8F0', wrap: true, flex: 4 }
+        { type: 'text', text: safeFlexText(status.text, '-'), size: 'xs', color: '#E2E8F0', wrap: true, flex: 4 }
       ]
     };
 
@@ -493,7 +657,7 @@ function buildAdjustSubPanel(groupId, status) {
       spacing: 'sm',
       margin: idx === 0 ? 'none' : 'md',
       contents: [
-        { type: 'text', text: c.courseName, size: 'md', weight: 'bold', color: '#1E293B', flex: 3 },
+        { type: 'text', text: safeFlexText(c.courseName, '課程'), size: 'md', weight: 'bold', color: '#1E293B', flex: 3 },
         { type: 'text', text: `${bal} 堂`, size: 'sm', weight: 'bold', align: 'end', color: isLow ? '#DC2626' : '#475569', flex: 2 },
         {
           type: 'box',
@@ -508,6 +672,10 @@ function buildAdjustSubPanel(groupId, status) {
       ]
     };
   });
+
+  if (courseRows.length === 0) {
+    courseRows.push({ type: 'text', text: '目前尚無課程資料', size: 'xs', color: '#64748B' });
+  }
 
   return {
     type: 'flex',
@@ -545,7 +713,7 @@ function buildSettingsSubPanel(status) {
       spacing: 'sm',
       margin: 'xs',
       contents: [
-        { type: 'text', text: status.text, size: 'xs', color: '#FDE68A', wrap: true, flex: 4 }
+        { type: 'text', text: safeFlexText(status.text, '-'), size: 'xs', color: '#FDE68A', wrap: true, flex: 4 }
       ]
     };
     if (status.type === 'confirm_reset') {
@@ -590,7 +758,15 @@ function buildSettingsSubPanel(status) {
               { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '一鍵清空', data: 'action=reset_ask' } }
             ]
           },
-          { type: 'button', style: 'link', height: 'sm', action: { type: 'postback', label: '重新認領身分', data: 'action=reclaim_prompt' } }
+          {
+            type: 'box',
+            layout: 'horizontal',
+            spacing: 'sm',
+            contents: [
+              { type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '重新認領身分', data: 'action=reclaim_prompt' } },
+              { type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '切換群組', data: 'action=select_group_prompt' } }
+            ]
+          }
         ]
       },
       footer: buildSubPanelNav('settings')
@@ -628,7 +804,13 @@ function buildHistoryCard(groupId, limit) {
     : rows.map(r => {
       const timeStr = Utilities.formatDate(new Date(r[1]), 'Asia/Taipei', 'MM/dd HH:mm');
       const sign = Number(r[7]) > 0 ? '+' : '';
-      return { type: 'text', text: `${timeStr}｜${r[6]} ${sign}${r[7]}（${r[4]}）`, size: 'xs', color: '#334155', wrap: true };
+      return {
+        type: 'text',
+        text: safeFlexText(`${timeStr}｜${safeFlexText(r[6], '課程')} ${sign}${r[7]}（${safeFlexText(r[4], '成員')}）`, '-'),
+        size: 'xs',
+        color: '#334155',
+        wrap: true
+      };
     });
 
   return {

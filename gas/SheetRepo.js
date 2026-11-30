@@ -32,14 +32,172 @@ function clearScheduleDeductedByTx(groupId, txId) {
 }
 
 // ==========================================
-// 12. 資料存取與快取工具函式
+// 12. 環境參數、LIFF 驗票、多群組解析與快取工具函式
 // ==========================================
+function getLineToken() {
+  const token = PropertiesService.getScriptProperties().getProperty('LINE_CHANNEL_ACCESS_TOKEN');
+  if (!token) throw new Error('尚未設定指令碼屬性 LINE_CHANNEL_ACCESS_TOKEN');
+  return token;
+}
+
+function getLineLoginChannelId() {
+  const channelId = PropertiesService.getScriptProperties().getProperty('LINE_LOGIN_CHANNEL_ID');
+  if (!channelId) throw new Error('尚未設定指令碼屬性 LINE_LOGIN_CHANNEL_ID');
+  return String(channelId).trim();
+}
+
+function getLiffId() {
+  return String(PropertiesService.getScriptProperties().getProperty('LIFF_ID') || '').trim();
+}
+
+function getBotBasicId() {
+  return String(PropertiesService.getScriptProperties().getProperty('BOT_BASIC_ID') || '').trim();
+}
+
+function computeSha256Hex(rawText) {
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(rawText || ''));
+  return bytes.map(b => ((b < 0 ? b + 256 : b).toString(16).padStart(2, '0'))).join('');
+}
+
+function verifyLiffIdToken(idToken) {
+  if (!idToken || typeof idToken !== 'string') {
+    throw new Error('AUTH_INVALID_TOKEN');
+  }
+
+  const hash = computeSha256Hex(idToken);
+  const cacheKey = 'liff_tok_' + hash;
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get(cacheKey);
+  if (cached) {
+    try {
+      const parsed = JSON.parse(cached);
+      if (parsed && parsed.userId) return parsed;
+    } catch (e) {}
+  }
+
+  const clientId = getLineLoginChannelId();
+  const res = UrlFetchApp.fetch('https://api.line.me/oauth2/v2.1/verify', {
+    method: 'post',
+    payload: {
+      id_token: idToken,
+      client_id: clientId
+    },
+    muteHttpExceptions: true
+  });
+
+  if (res.getResponseCode() !== 200) {
+    throw new Error('AUTH_INVALID_TOKEN');
+  }
+
+  let data = null;
+  try {
+    data = JSON.parse(res.getContentText());
+  } catch (e) {
+    throw new Error('AUTH_INVALID_TOKEN');
+  }
+
+  if (!data || !data.sub) {
+    throw new Error('AUTH_INVALID_TOKEN');
+  }
+
+  const verified = {
+    userId: String(data.sub),
+    name: data.name || '',
+    picture: data.picture || ''
+  };
+  cache.put(cacheKey, JSON.stringify(verified), 300);
+  return verified;
+}
+
+function getUserActiveGroups(userId) {
+  if (!userId) return [];
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
+  if (!sheet) return [];
+
+  const data = sheet.getDataRange().getValues();
+  const cache = CacheService.getScriptCache();
+  const seen = new Set();
+  const list = [];
+
+  for (let i = 1; i < data.length; i++) {
+    const gid = String(data[i][0] || '').trim();
+    const uid = String(data[i][1] || '').trim();
+    const status = String(data[i][4] || '').trim();
+    if (!gid || uid !== userId || status === 'left') continue;
+    if (seen.has(gid)) continue;
+    seen.add(gid);
+
+    const cachedName = cache.get('grp_name_' + gid);
+    const groupName = cachedName || ('訓練群組 (' + gid.slice(-4) + ')');
+    list.push({
+      groupId: gid,
+      groupName: groupName,
+      role: data[i][3] || 'trainer',
+      emoji: data[i][6] || '',
+      displayName: data[i][2] || ''
+    });
+  }
+  return list;
+}
+
+function setUserPreferredGroup(userId, groupId) {
+  if (!userId || !groupId) return;
+  CacheService.getScriptCache().put('active_grp_' + userId, String(groupId), 21600);
+}
+
+function clearUserPreferredGroup(userId) {
+  if (!userId) return;
+  CacheService.getScriptCache().remove('active_grp_' + userId);
+}
+
+function resolveActiveGroupForUser(userId, requestedGroupId) {
+  const groups = getUserActiveGroups(userId);
+  if (groups.length === 0) {
+    return { status: 'NO_GROUP', groups: [] };
+  }
+
+  if (requestedGroupId && groups.some(g => g.groupId === requestedGroupId)) {
+    setUserPreferredGroup(userId, requestedGroupId);
+    return { status: 'OK', groupId: requestedGroupId, groups: groups };
+  }
+
+  if (groups.length === 1) {
+    return { status: 'OK', groupId: groups[0].groupId, groups: groups };
+  }
+
+  const cachedGid = CacheService.getScriptCache().get('active_grp_' + userId);
+  if (cachedGid && groups.some(g => g.groupId === cachedGid)) {
+    return { status: 'OK', groupId: cachedGid, groups: groups };
+  }
+
+  return { status: 'NEED_SELECT', groups: groups };
+}
+
 function getWebAppExecUrl() {
   const url = ScriptApp.getService().getUrl() || '';
   return url.replace(/\/dev$/, '/exec');
 }
 
+function buildLiffCalendarUrl(groupId) {
+  const liffId = getLiffId();
+  if (!liffId) return '';
+  if (groupId) {
+    return `https://liff.line.me/${liffId}?groupId=${encodeURIComponent(groupId)}`;
+  }
+  return `https://liff.line.me/${liffId}`;
+}
+
+function buildOaMessageUrl(prefillText) {
+  const basicId = getBotBasicId();
+  if (!basicId) return '';
+  const text = prefillText || '選單';
+  return `https://line.me/R/oaMessage/${encodeURIComponent(basicId)}/?${encodeURIComponent(text)}`;
+}
+
 function buildPersonalCalendarUrl(groupId, userId, view) {
+  const liffUrl = buildLiffCalendarUrl(groupId);
+  if (liffUrl) return liffUrl;
+
   const execUrl = getWebAppExecUrl();
   if (!execUrl) return '';
   const token = Utilities.getUuid().replace(/-/g, '');
@@ -128,6 +286,42 @@ function upsertWeeklyMax(groupId, weekStartStr, weeklyMax) {
     }
   }
   wSheet.appendRow([groupId, "'" + weekStartStr, weeklyMax]);
+}
+
+function batchUpsertWeeklyMax(groupId, weeklyOverrides) {
+  if (!weeklyOverrides || typeof weeklyOverrides !== 'object') return;
+  const keys = Object.keys(weeklyOverrides);
+  if (keys.length === 0) return;
+
+  const wSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.WEEKLY_RULES);
+  const wData = wSheet.getDataRange().getValues();
+  const numCols = Math.max(3, wSheet.getLastColumn());
+  const rowMap = {};
+
+  for (let i = 1; i < wData.length; i++) {
+    while (wData[i].length < numCols) wData[i].push('');
+    if (wData[i][0] === groupId) {
+      rowMap[formatDateCell(wData[i][1])] = i;
+    }
+  }
+
+  let changed = false;
+  keys.forEach(weekStartStr => {
+    const val = Number(weeklyOverrides[weekStartStr]);
+    if (rowMap[weekStartStr] !== undefined) {
+      wData[rowMap[weekStartStr]][2] = val;
+      changed = true;
+    } else {
+      const newRow = [groupId, "'" + weekStartStr, val];
+      while (newRow.length < numCols) newRow.push('');
+      wData.push(newRow);
+      changed = true;
+    }
+  });
+
+  if (changed) {
+    wSheet.getRange(1, 1, wData.length, numCols).setValues(wData);
+  }
 }
 
 function updateDailyMax(groupId, dailyMax) {
@@ -225,7 +419,8 @@ function ensureDefaultCourses(groupId) {
   for (let i = 1; i < data.length; i++) {
     if (data[i][0] === groupId) return;
   }
-  DEFAULT_COURSES.forEach(c => sheet.appendRow([groupId, c.name, c.isPool, c.lowThreshold, true]));
+  const rows = DEFAULT_COURSES.map(c => [groupId, c.name, c.isPool, c.lowThreshold, true]);
+  sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, 5).setValues(rows);
   invalidateGroupCache(groupId);
 }
 
@@ -337,12 +532,6 @@ function markUserLeft(groupId, userId) {
   }
 }
 
-function getLineToken() {
-  const token = PropertiesService.getScriptProperties().getProperty('LINE_CHANNEL_ACCESS_TOKEN');
-  if (!token) throw new Error('尚未設定指令碼屬性 LINE_CHANNEL_ACCESS_TOKEN');
-  return token;
-}
-
 function fetchGroupMemberName(groupId, userId) {
   try {
     const url = `https://api.line.me/v2/bot/group/${groupId}/member/${userId}`;
@@ -353,10 +542,21 @@ function fetchGroupMemberName(groupId, userId) {
     });
     if (res.getResponseCode() === 200) return JSON.parse(res.getContentText()).displayName || '群組成員';
   } catch (e) {}
+
+  try {
+    const profileUrl = `https://api.line.me/v2/bot/profile/${userId}`;
+    const pRes = UrlFetchApp.fetch(profileUrl, {
+      method: 'get',
+      headers: { Authorization: 'Bearer ' + getLineToken() },
+      muteHttpExceptions: true
+    });
+    if (pRes.getResponseCode() === 200) return JSON.parse(pRes.getContentText()).displayName || '群組成員';
+  } catch (e) {}
+
   return '群組成員';
 }
 
-function replyMessages(replyToken, messages, fallbackGroupId) {
+function replyMessages(replyToken, messages, fallbackTargetId) {
   if (!replyToken) return;
   const res = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/reply', {
     method: 'post',
@@ -366,9 +566,9 @@ function replyMessages(replyToken, messages, fallbackGroupId) {
     muteHttpExceptions: true
   });
   if (res.getResponseCode() !== 200) {
-    logError(fallbackGroupId || '', 'LINE_REPLY_ERROR', `HTTP ${res.getResponseCode()}: ${res.getContentText()}`, JSON.stringify(messages));
-    if (fallbackGroupId) {
-      pushMessages(fallbackGroupId, messages);
+    logError(fallbackTargetId || '', 'LINE_REPLY_ERROR', `HTTP ${res.getResponseCode()}: ${res.getContentText()}`, JSON.stringify(messages));
+    if (fallbackTargetId) {
+      pushMessages(fallbackTargetId, messages);
     }
   }
 }

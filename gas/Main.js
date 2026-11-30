@@ -1,39 +1,44 @@
 // ==========================================
-// 2. Web 入口：doGet 提供月曆網頁，doPost 處理 API 與 Webhook
+// 2. Web 入口：doGet 提供 LIFF 導引頁，doPost 處理 API 與 Webhook
 // ==========================================
 function doGet(e) {
   const params = (e && e.parameter) || {};
-  const token = params.token || '';
-  let groupId = params.groupId || '';
-  let userId = '';
-  let deviceAuthToken = '';
+  const groupId = params.groupId || '';
+  const liffUrl = buildLiffCalendarUrl(groupId);
+  const safeHref = liffUrl ? liffUrl.replace(/"/g, '&quot;') : '';
 
-  if (token) {
-    const rawSess = CacheService.getScriptCache().get('cal_sess_' + token);
-    if (rawSess) {
-      try {
-        const sess = JSON.parse(rawSess);
-        groupId = sess.groupId || groupId;
-        userId = sess.userId || '';
-        if (groupId && userId) {
-          deviceAuthToken = signDeviceCredential(groupId, userId);
-        }
-      } catch (err) {}
-    }
-  }
+  const actionHtml = safeHref
+    ? `<a class="btn" href="${safeHref}">前往 LINE 開啟排課月曆</a>`
+    : `<div class="warn">尚未設定 LIFF_ID，請管理員於 GAS 指令碼屬性補齊 LIFF_ID。</div>`;
 
-  const sessionPayload = {
-    groupId: groupId,
-    userId: userId,
-    deviceAuthToken: deviceAuthToken,
-    initialView: params.view || 'calendar',
-    execUrl: getWebAppExecUrl()
-  };
+  const html = `<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>課程排課月曆</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: flex; justify-content: center; align-items: center; padding: 24px; background: #F1F5F9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #0F172A; }
+    .card { width: 100%; max-width: 420px; background: #FFFFFF; border-radius: 16px; padding: 28px 22px; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08); text-align: center; }
+    .icon { font-size: 40px; margin-bottom: 12px; }
+    h1 { margin: 0 0 10px; font-size: 20px; color: #0F172A; }
+    p { margin: 0 0 22px; font-size: 14px; line-height: 1.6; color: #475569; }
+    .btn { display: inline-block; width: 100%; padding: 13px 16px; border-radius: 10px; background: #06C755; color: #FFFFFF; font-size: 15px; font-weight: 700; text-decoration: none; }
+    .warn { background: #FEF3C7; color: #92400E; padding: 12px; border-radius: 8px; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">📅</div>
+    <h1>請透過 LINE 開啟新版月曆</h1>
+    <p>排課月曆已升級為 LINE LIFF 靜態網頁版本，請點擊下方按鈕以您的 LINE 身分安全登入並檢視課表。</p>
+    ${actionHtml}
+  </div>
+</body>
+</html>`;
 
-  const template = HtmlService.createTemplateFromFile('Calendar');
-  template.sessionJson = JSON.stringify(sessionPayload).replace(/</g, '\\u003c');
-
-  return template.evaluate()
+  return HtmlService.createHtmlOutput(html)
     .setTitle('課程排課月曆')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no')
     .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
@@ -44,13 +49,17 @@ function doPost(e) {
     const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
     const body = JSON.parse(raw);
 
-    if (body && body.apiAction) {
+    if (body && (body.action || body.apiAction) && !Array.isArray(body.events)) {
       return handleCalendarApiPost(body);
     }
 
     const lock = LockService.getScriptLock();
+    if (!lock.tryLock(15000)) {
+      logError('', 'doPost', 'Lock timeout while processing webhook events', raw);
+      return ContentService.createTextOutput(JSON.stringify({ status: 'busy' }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
     try {
-      lock.waitLock(15000);
       const events = body.events || [];
       const cache = CacheService.getScriptCache();
 
@@ -73,54 +82,136 @@ function doPost(e) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
-function handleCalendarApiPost(body) {
+function jsonResponse(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function handleCalendarApiPost(payload) {
+  const action = (payload && (payload.action || payload.apiAction)) || '';
   try {
-    const verifiedUserId = resolveVerifiedUserId(body.groupId, body.userId, body.deviceAuthToken);
+    let verifiedUserId = null;
+    try {
+      verifiedUserId = resolveVerifiedUserId(payload);
+    } catch (authErr) {
+      if (authErr && authErr.message === 'AUTH_INVALID_TOKEN') {
+        return jsonResponse({
+          ok: false,
+          errorCode: 'AUTH_INVALID_TOKEN',
+          message: '登入已過期，請重新驗證',
+          error: '登入已過期，請重新驗證'
+        });
+      }
+      throw authErr;
+    }
+
+    if (!verifiedUserId) {
+      return jsonResponse({
+        ok: false,
+        errorCode: 'AUTH_INVALID_TOKEN',
+        message: '登入已過期，請重新驗證',
+        error: '登入已過期，請重新驗證'
+      });
+    }
+
+    const grpRes = resolveActiveGroupForUser(verifiedUserId, payload.groupId || '');
+    if (grpRes.status === 'NO_GROUP') {
+      return jsonResponse({
+        ok: false,
+        errorCode: 'NO_GROUP',
+        message: '請先在 LINE 群組中啟用機器人',
+        error: '請先在 LINE 群組中啟用機器人'
+      });
+    }
+    if (grpRes.status === 'NEED_SELECT') {
+      return jsonResponse({
+        ok: true,
+        needSelectGroup: true,
+        groups: grpRes.groups
+      });
+    }
+
+    const resolvedGroupId = grpRes.groupId;
+    const resolvedDisplayName = payload._verifiedName || payload.displayName || '';
 
     // 寫入型請求的冪等防重複檢查（避免 Timeout 重試導致重複寫入）
-    const writeActions = ['saveStudentMonthChanges', 'saveScheduleSettings', 'saveMyEmoji', 'bookSlot', 'cancelOrReschedule', 'importScheduleText', 'undoScheduleAction'];
-    if (body.reqId && writeActions.includes(body.apiAction)) {
-      const cachedResp = CacheService.getScriptCache().get('req_' + body.reqId);
+    const writeActions = [
+      'saveStudentMonthChanges', 'apiSaveStudentMonthChanges',
+      'saveScheduleSettings', 'apiSaveScheduleSettings',
+      'saveMyEmoji', 'apiSaveMyEmoji',
+      'bookSlot', 'apiBookSlot',
+      'cancelOrReschedule', 'apiCancelOrRescheduleSlot',
+      'importScheduleText', 'apiImportScheduleText',
+      'undoScheduleAction', 'apiUndoScheduleAction'
+    ];
+    if (payload.reqId && writeActions.includes(action)) {
+      const cachedResp = CacheService.getScriptCache().get('req_' + payload.reqId);
       if (cachedResp) {
         return ContentService.createTextOutput(cachedResp).setMimeType(ContentService.MimeType.JSON);
       }
     }
 
     let data = null;
-    switch (body.apiAction) {
+    switch (action) {
       case 'getMonthData':
-        data = apiGetMonthData(body.groupId, verifiedUserId, body.displayName, body.monthStr, body.autoJump === true);
+      case 'apiGetMonthData':
+        data = apiGetMonthData(resolvedGroupId, verifiedUserId, resolvedDisplayName, payload.monthStr, payload.autoJump === true);
         break;
       case 'saveStudentMonthChanges':
-        data = apiSaveStudentMonthChanges(body.groupId, verifiedUserId, body.monthStr, body.weeklyOverrides, body.dailyMax, body.changes, body.notifyGroup);
+      case 'apiSaveStudentMonthChanges':
+        data = apiSaveStudentMonthChanges(resolvedGroupId, verifiedUserId, payload.monthStr, payload.weeklyOverrides, payload.dailyMax, payload.changes, payload.notifyGroup);
         break;
       case 'saveScheduleSettings':
-        data = apiSaveScheduleSettings(body.groupId, verifiedUserId, body.startHour, body.endHour, body.defaultWeeklyMax, body.dailyMax, body.trainerEmojis, body.currentMonthStr);
+      case 'apiSaveScheduleSettings':
+        data = apiSaveScheduleSettings(resolvedGroupId, verifiedUserId, payload.startHour, payload.endHour, payload.defaultWeeklyMax, payload.dailyMax, payload.trainerEmojis, payload.currentMonthStr);
         break;
       case 'saveMyEmoji':
-        data = apiSaveMyEmoji(body.groupId, verifiedUserId, body.displayName, body.emoji, body.currentMonthStr);
+      case 'apiSaveMyEmoji':
+        data = apiSaveMyEmoji(resolvedGroupId, verifiedUserId, resolvedDisplayName, payload.emoji, payload.currentMonthStr);
         break;
       case 'bookSlot':
-        data = apiBookSlot(body.groupId, verifiedUserId, body.displayName, body.monthStr, body.dateStr, body.hour);
+      case 'apiBookSlot':
+        data = apiBookSlot(resolvedGroupId, verifiedUserId, resolvedDisplayName, payload.monthStr, payload.dateStr, payload.hour);
         break;
       case 'cancelOrReschedule':
-        data = apiCancelOrRescheduleSlot(body.groupId, verifiedUserId, body.displayName, body.monthStr, body.oldDate, body.oldHour, body.newDate, body.newHour);
+      case 'apiCancelOrRescheduleSlot':
+        data = apiCancelOrRescheduleSlot(resolvedGroupId, verifiedUserId, resolvedDisplayName, payload.monthStr, payload.oldDate, payload.oldHour, payload.newDate, payload.newHour);
         break;
       case 'importScheduleText':
-        data = apiImportScheduleText(body.groupId, verifiedUserId, body.monthStr, body.rawText, body.dryRun === true);
+      case 'apiImportScheduleText':
+        data = apiImportScheduleText(resolvedGroupId, verifiedUserId, payload.monthStr, payload.rawText, payload.dryRun === true);
         break;
       case 'undoScheduleAction':
-        data = apiUndoScheduleAction(body.groupId, verifiedUserId, body.undoId, body.monthStr);
+      case 'apiUndoScheduleAction':
+        data = apiUndoScheduleAction(resolvedGroupId, verifiedUserId, payload.undoId, payload.monthStr);
         break;
       default:
-        throw new Error('未知的月曆操作：' + body.apiAction);
+        throw new Error('未知的月曆操作：' + action);
     }
 
-    const jsonStr = JSON.stringify({ ok: true, data: data });
-    if (body.reqId && writeActions.includes(body.apiAction)) {
+    if (data && data.needSelectGroup === true) {
+      return jsonResponse({ ok: true, needSelectGroup: true, groups: data.groups || [] });
+    }
+    if (data && data.ok === false && data.errorCode) {
+      return jsonResponse({
+        ok: false,
+        errorCode: data.errorCode,
+        message: data.message || '操作失敗',
+        error: data.message || '操作失敗'
+      });
+    }
+
+    const respObj = {
+      ok: true,
+      activeGroupId: resolvedGroupId,
+      groups: grpRes.groups,
+      data: data
+    };
+    const jsonStr = JSON.stringify(respObj);
+    if (payload.reqId && writeActions.includes(action)) {
       try {
         if (jsonStr.length < 90000) {
-          CacheService.getScriptCache().put('req_' + body.reqId, jsonStr, 300);
+          CacheService.getScriptCache().put('req_' + payload.reqId, jsonStr, 300);
         }
       } catch (e) {}
     }
@@ -128,14 +219,20 @@ function handleCalendarApiPost(body) {
     return ContentService.createTextOutput(jsonStr)
       .setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
-    logError(body.groupId || '', 'CAL_API_' + body.apiAction, err.toString(), JSON.stringify(body));
-    return ContentService.createTextOutput(JSON.stringify({ ok: false, error: err.message || err.toString() }))
-      .setMimeType(ContentService.MimeType.JSON);
+    const safeLogPayload = payload ? Object.assign({}, payload, { idToken: payload.idToken ? '[REDACTED]' : '' }) : {};
+    logError((payload && payload.groupId) || '', 'CAL_API_' + action, err.toString(), JSON.stringify(safeLogPayload));
+    const msg = (err && err.message) ? err.message : String(err);
+    return jsonResponse({
+      ok: false,
+      errorCode: msg === 'AUTH_INVALID_TOKEN' ? 'AUTH_INVALID_TOKEN' : 'API_ERROR',
+      message: msg,
+      error: msg
+    });
   }
 }
 
 // ==========================================
-// 3. 裝置無感憑證簽章與驗證（零挑人機制）
+// 3. LIFF ID Token 驗證與舊版裝置簽章相容
 // ==========================================
 function getSigningSecret() {
   const props = PropertiesService.getScriptProperties();
@@ -153,18 +250,27 @@ function signDeviceCredential(groupId, userId) {
   return Utilities.base64EncodeWebSafe(sigBytes);
 }
 
-function resolveVerifiedUserId(groupId, userId, deviceAuthToken) {
-  if (!groupId) {
-    throw new Error('缺少群組資訊，請回到 LINE 群組輸入「管理」並點擊「📅 月曆」開啟。');
+function resolveVerifiedUserId(payload) {
+  if (!payload || typeof payload !== 'object') {
+    return null;
   }
-  if (!userId) {
-    throw new Error('SESSION_EXPIRED');
+
+  // 1. 優先驗證 LIFF ID Token
+  if (payload.idToken) {
+    const verified = verifyLiffIdToken(payload.idToken);
+    payload._verifiedName = verified.name || '';
+    return verified.userId;
   }
-  if (deviceAuthToken) {
-    const expected = signDeviceCredential(groupId, userId);
-    if (deviceAuthToken !== expected) {
-      throw new Error('SESSION_EXPIRED');
+
+  // 2. 過渡相容：舊版 userId + sig / deviceAuthToken 簽章驗證
+  const legacySig = payload.sig || payload.deviceAuthToken || '';
+  if (payload.groupId && payload.userId && legacySig) {
+    const expected = signDeviceCredential(payload.groupId, payload.userId);
+    if (legacySig === expected) {
+      return payload.userId;
     }
+    throw new Error('AUTH_INVALID_TOKEN');
   }
-  return userId;
+
+  return null;
 }
