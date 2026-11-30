@@ -244,6 +244,11 @@ window.addEventListener('DOMContentLoaded', initApp);
 // 資料載入與多群組選擇
 // ==========================================
 async function loadMonth(monthStr, autoJump) {
+  const prevBtn = document.getElementById('btnPrevMonth');
+  const nextBtn = document.getElementById('btnNextMonth');
+  if (prevBtn) prevBtn.disabled = true;
+  if (nextBtn) nextBtn.disabled = true;
+
   showLoading(true, '⏳ 載入排課月曆中...', '正在同步整月課表');
   state.pendingChanges = {};
   state.pendingWeeklyOverrides = {};
@@ -278,6 +283,9 @@ async function loadMonth(monthStr, autoJump) {
     } else {
       showFatalError('讀取課表失敗', (err && err.message) ? err.message : String(err));
     }
+  } finally {
+    if (prevBtn) prevBtn.disabled = false;
+    if (nextBtn) nextBtn.disabled = false;
   }
 }
 
@@ -383,7 +391,7 @@ function switchTab(tab) {
 }
 
 function shiftMonth(deltaMonths) {
-  if (!state.currentMonthStr) return;
+  if (state.inFlight || !state.currentMonthStr) return;
   if (Object.keys(state.pendingChanges).length > 0 || Object.keys(state.pendingWeeklyOverrides).length > 0) {
     if (!confirm('本月有尚未儲存的修改，確定切換月份嗎？')) return;
   }
@@ -593,7 +601,7 @@ function renderOverviewList() {
         } else {
           const actionText = isStudent ? '編輯 ▸' : (state.rescheduleFrom ? '點此改期 ▸' : '點一下認領 ▸');
           html += `
-            <div class="ov-slot open" onclick="onOverviewSlotClick('${dStr}', ${s.hour})">
+            <div class="ov-slot open" onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)">
               <span>${padHour(s.hour)}｜🟢 待認領</span>
               <span style="font-size:12px; font-weight:700;">${actionText}</span>
             </div>
@@ -612,11 +620,11 @@ function renderOverviewList() {
   }
 }
 
-function onOverviewSlotClick(dateStr, hour) {
+function onOverviewSlotClick(dateStr, hour, triggerEl) {
   if (isStudentView()) {
     openDayModal(dateStr);
   } else {
-    handleCoachSlotAction(dateStr, hour);
+    handleCoachSlotAction(dateStr, hour, triggerEl);
   }
 }
 
@@ -688,7 +696,7 @@ function renderDayModalContent(dateStr) {
       }
     }
 
-    html += `<div class="${cls}" onclick="onModalSlotClick('${dateStr}', ${h})">${label}</div>`;
+    html += `<div class="${cls}" onclick="onModalSlotClick('${dateStr}', ${h}, this)">${label}</div>`;
   }
   listEl.innerHTML = html;
 }
@@ -701,7 +709,7 @@ function adjSelectedWeekMax(delta) {
   renderDayModalContent(state.activeModalDate);
 }
 
-function onModalSlotClick(dateStr, hour) {
+function onModalSlotClick(dateStr, hour, triggerEl) {
   if (isStudentView()) {
     const key = `${dateStr}_${hour}`;
     const baseSlot = state.monthData.slots[key] || { status: 'BLOCKED' };
@@ -716,10 +724,10 @@ function onModalSlotClick(dateStr, hour) {
     return;
   }
 
-  handleCoachSlotAction(dateStr, hour);
+  handleCoachSlotAction(dateStr, hour, triggerEl);
 }
 
-function handleCoachSlotAction(dateStr, hour) {
+function handleCoachSlotAction(dateStr, hour, triggerEl) {
   if (state.inFlight) return;
   const s = getEffectiveSlot(dateStr, hour);
   const weekStart = getSundayStr(dateStr);
@@ -740,7 +748,7 @@ function handleCoachSlotAction(dateStr, hour) {
         return;
       }
       closeModalById('dayModalBg');
-      execCancelOrReschedule(state.rescheduleFrom.date, state.rescheduleFrom.hour, dateStr, hour);
+      execCancelOrReschedule(state.rescheduleFrom.date, state.rescheduleFrom.hour, dateStr, hour, triggerEl);
       return;
     }
 
@@ -754,7 +762,7 @@ function handleCoachSlotAction(dateStr, hour) {
     }
 
     closeModalById('dayModalBg');
-    execBook(dateStr, hour);
+    execBook(dateStr, hour, triggerEl);
   } else if (s.status === 'BOOKED') {
     if (s.trainerId !== state.userId) {
       alert(`此時段已由「${s.trainerTag || s.trainerName}」預約。`);
@@ -812,9 +820,14 @@ async function handleTimeoutRecovery(fallbackMsg) {
 // ==========================================
 // 非同步寫入操作（皆含防連點鎖定與 finally 復原）
 // ==========================================
-async function execBook(dateStr, hour) {
+async function execBook(dateStr, hour, triggerEl) {
   if (state.inFlight) return;
   state.inFlight = true;
+  if (triggerEl) {
+    triggerEl.disabled = true;
+    triggerEl.style.pointerEvents = 'none';
+    triggerEl.style.opacity = '0.55';
+  }
   showLoading(true, '⏳ 正在鎖定時段...', '');
   try {
     const res = await callGasApi('bookSlot', {
@@ -838,6 +851,11 @@ async function execBook(dateStr, hour) {
       loadMonth(state.currentMonthStr, false);
     }
   } finally {
+    if (triggerEl) {
+      triggerEl.disabled = false;
+      triggerEl.style.pointerEvents = '';
+      triggerEl.style.opacity = '';
+    }
     state.inFlight = false;
   }
 }
@@ -845,10 +863,13 @@ async function execBook(dateStr, hour) {
 async function execCancelOrReschedule(oldDate, oldHour, newDate, newHour, triggerBtn) {
   if (state.inFlight) return;
   state.inFlight = true;
-  const origText = triggerBtn ? triggerBtn.textContent : '';
+  const isButton = triggerBtn && triggerBtn.tagName === 'BUTTON';
+  const origText = isButton ? triggerBtn.textContent : '';
   if (triggerBtn) {
     triggerBtn.disabled = true;
-    triggerBtn.textContent = '⏳ 處理中...';
+    triggerBtn.style.pointerEvents = 'none';
+    if (isButton) triggerBtn.textContent = '⏳ 處理中...';
+    else triggerBtn.style.opacity = '0.55';
   }
   closeModalById('coachModalBg');
   showLoading(true, '⏳ 正在更新課表...', '');
@@ -880,7 +901,9 @@ async function execCancelOrReschedule(oldDate, oldHour, newDate, newHour, trigge
   } finally {
     if (triggerBtn) {
       triggerBtn.disabled = false;
-      triggerBtn.textContent = origText;
+      triggerBtn.style.pointerEvents = '';
+      if (isButton) triggerBtn.textContent = origText;
+      else triggerBtn.style.opacity = '';
     }
     state.inFlight = false;
   }
@@ -974,6 +997,8 @@ async function submitMyEmoji() {
 }
 
 async function saveStudentMonth(notifyGroup) {
+  const u = getCurrentUser();
+  if (!u || u.role !== 'student') return;
   if (state.inFlight) return;
   state.inFlight = true;
   const b1 = document.getElementById('btnSaveOnly');
@@ -1024,6 +1049,8 @@ async function saveStudentMonth(notifyGroup) {
 }
 
 function openSettingsModal() {
+  const u = getCurrentUser();
+  if (!u || u.role !== 'student') return;
   const cfg = state.monthData.config;
   const sSel = document.getElementById('selStartHour');
   const eSel = document.getElementById('selEndHour');
@@ -1062,6 +1089,8 @@ function openSettingsModal() {
 }
 
 async function submitSettings() {
+  const u = getCurrentUser();
+  if (!u || u.role !== 'student') return;
   if (state.inFlight) return;
   state.inFlight = true;
   const btn = document.getElementById('btnSubmitSettings');
@@ -1144,6 +1173,8 @@ async function copyExportText() {
 }
 
 function openImportModal() {
+  const u = getCurrentUser();
+  if (!u || u.role !== 'student') return;
   document.getElementById('importTextarea').value = '';
   document.getElementById('importErrBox').style.display = 'none';
   document.getElementById('importWarnBox').style.display = 'none';
@@ -1152,6 +1183,8 @@ function openImportModal() {
 }
 
 async function runImportText(dryRun) {
+  const u = getCurrentUser();
+  if (!u || u.role !== 'student') return;
   if (state.inFlight) return;
   state.inFlight = true;
   const bDry = document.getElementById('btnImportDryRun');
