@@ -1,0 +1,1101 @@
+// ==========================================
+// 7. 月曆後端業務邏輯（讀取無鎖高速、寫入原子整批處理＋快照復原）
+// ==========================================
+function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump) {
+  if (!groupId || !userId) throw new Error('SESSION_EXPIRED');
+
+  const user = ensureUserRegistered(groupId, userId, displayName);
+  const hasStudent = !!getGroupStudent(groupId);
+  const config = getScheduleConfig(groupId);
+  const todayStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd');
+  let targetMonth = monthStr || todayStr.slice(0, 7);
+
+  const groupUsers = getActiveGroupUsers(groupId);
+  const userTagMap = {};
+  groupUsers.forEach(u => {
+    userTagMap[u.userId] = u.avatarEmoji || u.displayName;
+  });
+
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+  const data = sheet.getDataRange().getValues();
+
+  // 教練首次進入未指定月份時，若本月今日起已無待認領空檔且下月有空檔，智慧跳轉至下月
+  if (autoJump && !monthStr && user.role === 'trainer') {
+    const curMonthPrefix = targetMonth;
+    const dObj = new Date(Number(targetMonth.slice(0, 4)), Number(targetMonth.slice(5, 7)), 1, 12, 0, 0);
+    const nextMonthPrefix = `${dObj.getFullYear()}-${String(dObj.getMonth() + 1).padStart(2, '0')}`;
+    let hasCurOpen = false;
+    let hasNextOpen = false;
+
+    for (let i = 1; i < data.length; i++) {
+      const r = data[i];
+      if (r[1] !== groupId || r[4] !== 'OPEN') continue;
+      const dStr = formatDateCell(r[2]);
+      if (dStr.startsWith(curMonthPrefix) && dStr >= todayStr) hasCurOpen = true;
+      if (dStr.startsWith(nextMonthPrefix)) hasNextOpen = true;
+    }
+    if (!hasCurOpen && hasNextOpen) {
+      targetMonth = nextMonthPrefix;
+    }
+  }
+
+  const monthDates = getMonthDateList(targetMonth);
+  const firstSunday = getSundayStr(parseYmd(monthDates[0]));
+  const lastSunday = getSundayStr(parseYmd(monthDates[monthDates.length - 1]));
+
+  const relevantDatesSet = new Set();
+  let curSun = firstSunday;
+  while (curSun <= lastSunday) {
+    getWeekDateList(curSun).forEach(d => relevantDatesSet.add(d));
+    curSun = addDaysStr(curSun, 7);
+  }
+
+  const slots = {};
+  const dayNotes = {};
+
+  for (let i = 1; i < data.length; i++) {
+    const r = data[i];
+    if (r[1] !== groupId) continue;
+    const dStr = formatDateCell(r[2]);
+    if (!relevantDatesSet.has(dStr)) continue;
+    const st = r[4];
+    const hr = Number(r[3]);
+
+    if (st === 'DAY_NOTE' && hr === -1) {
+      dayNotes[dStr] = r[7] || '';
+      continue;
+    }
+
+    if (st === 'OPEN' || st === 'BOOKED') {
+      const tId = r[5] || '';
+      const tName = r[6] || '';
+      const tTag = (tId && userTagMap[tId]) ? userTagMap[tId] : tName;
+      slots[`${dStr}_${hr}`] = {
+        scheduleId: r[0],
+        date: dStr,
+        hour: hr,
+        status: st,
+        trainerId: tId,
+        trainerName: tName,
+        trainerTag: tTag
+      };
+    }
+  }
+
+  const wSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.WEEKLY_RULES);
+  const wData = wSheet.getDataRange().getValues();
+  const weeklyLimits = {};
+  for (let i = 1; i < wData.length; i++) {
+    if (wData[i][0] === groupId) {
+      weeklyLimits[formatDateCell(wData[i][1])] = Number(wData[i][2]);
+    }
+  }
+
+  const exportTextWithOpen = generateFormattedMonthTextFromRows(data, groupId, targetMonth, true, config, userTagMap);
+  const exportTextBookedOnly = generateFormattedMonthTextFromRows(data, groupId, targetMonth, false, config, userTagMap);
+
+  return {
+    user: {
+      userId: user.userId,
+      displayName: user.displayName,
+      role: user.role,
+      avatarEmoji: user.avatarEmoji || '',
+      deviceAuthToken: signDeviceCredential(groupId, user.userId)
+    },
+    hasStudent,
+    trainers: groupUsers.filter(u => u.role === 'trainer'),
+    config,
+    monthStr: targetMonth,
+    monthDates,
+    weeklyLimits,
+    slots,
+    dayNotes,
+    exportTextWithOpen,
+    exportTextBookedOnly
+  };
+}
+
+function saveUndoSnapshot(groupId, userId, label, slotEntries) {
+  if (!slotEntries || slotEntries.length === 0) return '';
+  const undoId = 'UNDO_' + Utilities.getUuid().replace(/-/g, '').slice(0, 12);
+  const payload = {
+    groupId,
+    userId,
+    label,
+    entries: slotEntries
+  };
+  CacheService.getScriptCache().put('undo_' + undoId, JSON.stringify(payload), 600);
+  return undoId;
+}
+
+function apiUndoScheduleAction(groupId, userId, undoId, monthStr, silentPush) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    if (!undoId) throw new Error('已超過復原時限或無可復原的操作。');
+    const cache = CacheService.getScriptCache();
+    const raw = cache.get('undo_' + undoId);
+    if (!raw) throw new Error('復原連結已過期（超過 10 分鐘）或已使用過。');
+
+    const snap = JSON.parse(raw);
+    if (snap.groupId !== groupId) throw new Error('群組不符，無法執行復原。');
+
+    const user = ensureUserRegistered(groupId, userId);
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+    const data = sheet.getDataRange().getValues();
+    const numCols = Math.max(10, sheet.getLastColumn());
+    const now = new Date();
+
+    const rowIndexMap = {};
+    for (let i = 1; i < data.length; i++) {
+      while (data[i].length < numCols) data[i].push('');
+      if (data[i][1] === groupId) {
+        const key = `${formatDateCell(data[i][2])}_${Number(data[i][3])}`;
+        rowIndexMap[key] = i;
+      }
+    }
+
+    snap.entries.forEach(ent => {
+      const idx = rowIndexMap[ent.key];
+      if (idx !== undefined) {
+        const curRow = data[idx];
+        if (curRow[4] !== ent.expectedAfterStatus || (curRow[5] || '') !== (ent.expectedAfterTrainerId || '')) {
+          throw new Error(`時段 ${formatShortDate(ent.date)} ${padHour(ent.hour)} 已被其他人更新過，為避免覆蓋已中止復原。`);
+        }
+      }
+    });
+
+    snap.entries.forEach(ent => {
+      const idx = rowIndexMap[ent.key];
+      if (idx !== undefined) {
+        data[idx][4] = ent.beforeStatus;
+        data[idx][5] = ent.beforeTrainerId || '';
+        data[idx][6] = ent.beforeTrainerName || '';
+        data[idx][7] = ent.beforeCourseName || '未定';
+        data[idx][8] = now;
+      } else if (ent.beforeStatus && ent.beforeStatus !== 'NONE') {
+        const newRow = [
+          generateSchedId(),
+          groupId,
+          "'" + ent.date,
+          Number(ent.hour),
+          ent.beforeStatus,
+          ent.beforeTrainerId || '',
+          ent.beforeTrainerName || '',
+          ent.beforeCourseName || '未定',
+          now,
+          ''
+        ];
+        data.push(newRow);
+      }
+    });
+
+    sheet.getRange(1, 1, data.length, numCols).setValues(data);
+    cache.remove('undo_' + undoId);
+
+    const tag = user.avatarEmoji || user.displayName;
+    if (!silentPush) {
+      pushCompactTextToGroup(groupId, `↩️ ${tag} 已復原操作（${snap.label}）`);
+    }
+
+    const res = apiGetMonthData(groupId, userId, user.displayName, monthStr, false);
+    res.toastMessage = `↩️ 已復原：${snap.label}`;
+    return res;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function apiSaveMyEmoji(groupId, userId, displayName, emoji, currentMonthStr) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const user = ensureUserRegistered(groupId, userId, displayName);
+    const cleanEmoji = String(emoji || '').trim();
+
+    if (cleanEmoji.length > 8) {
+      throw new Error('代表符號請控制在 8 個字元以內');
+    }
+
+    if (cleanEmoji) {
+      const allUsers = getActiveGroupUsers(groupId);
+      const conflict = allUsers.find(u => u.userId !== userId && u.avatarEmoji === cleanEmoji);
+      if (conflict) {
+        throw new Error(`符號「${cleanEmoji}」已被「${conflict.displayName}」使用，請換一個符號`);
+      }
+    }
+
+    const uSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
+    const uData = uSheet.getDataRange().getValues();
+    for (let i = 1; i < uData.length; i++) {
+      if (uData[i][0] === groupId && uData[i][1] === userId) {
+        uSheet.getRange(i + 1, 7).setValue(cleanEmoji);
+        break;
+      }
+    }
+    invalidateUserCache(groupId);
+
+    return apiGetMonthData(groupId, userId, user.displayName, currentMonthStr, false);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, dailyMax, changes, notifyGroup, silentPush) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const user = getUser(groupId, userId);
+    if (!user || user.role !== 'student') throw new Error('僅限學生管理員可修改開放與禁排時段');
+
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+    const data = sheet.getDataRange().getValues();
+    const numCols = Math.max(10, sheet.getLastColumn());
+    const rowIndexMap = {};
+
+    for (let i = 1; i < data.length; i++) {
+      while (data[i].length < numCols) data[i].push('');
+      if (data[i][1] === groupId) {
+        const key = `${formatDateCell(data[i][2])}_${Number(data[i][3])}`;
+        rowIndexMap[key] = i;
+      }
+    }
+
+    const simBookedByDay = {};
+    const simBookedByWeek = {};
+    const changeMap = {};
+    (changes || []).forEach(ch => {
+      changeMap[`${ch.date}_${ch.hour}`] = ch.status;
+    });
+
+    for (let i = 1; i < data.length; i++) {
+      const r = data[i];
+      if (r[1] !== groupId) continue;
+      const dStr = formatDateCell(r[2]);
+      const hr = Number(r[3]);
+      const key = `${dStr}_${hr}`;
+      const finalSt = changeMap[key] !== undefined ? changeMap[key] : r[4];
+      if (finalSt === 'BOOKED') {
+        simBookedByDay[dStr] = (simBookedByDay[dStr] || 0) + 1;
+        const wk = getSundayStr(parseYmd(dStr));
+        simBookedByWeek[wk] = (simBookedByWeek[wk] || 0) + 1;
+      }
+    }
+
+    const config = getScheduleConfig(groupId);
+    const targetDailyMax = (dailyMax !== undefined && dailyMax !== null) ? Number(dailyMax) : config.dailyMax;
+    Object.keys(simBookedByDay).forEach(dStr => {
+      if (simBookedByDay[dStr] > targetDailyMax) {
+        throw new Error(`${formatShortDate(dStr)} 已有 ${simBookedByDay[dStr]} 堂預約，單日上限不可低於此數量`);
+      }
+    });
+
+    if (weeklyOverrides && typeof weeklyOverrides === 'object') {
+      Object.keys(weeklyOverrides).forEach(wkStart => {
+        const newWMax = Number(weeklyOverrides[wkStart]);
+        const curBooked = simBookedByWeek[wkStart] || 0;
+        if (curBooked > newWMax) {
+          throw new Error(`${formatShortDate(wkStart)} 當週已有 ${curBooked} 堂預約，週上限不可低於此數量`);
+        }
+      });
+    }
+
+    if (dailyMax !== undefined && dailyMax !== null) {
+      updateDailyMax(groupId, targetDailyMax);
+    }
+    if (weeklyOverrides && typeof weeklyOverrides === 'object') {
+      Object.keys(weeklyOverrides).forEach(wkStart => {
+        upsertWeeklyMax(groupId, wkStart, Number(weeklyOverrides[wkStart]));
+      });
+    }
+
+    const cancelledBookings = [];
+    const undoEntries = [];
+    const now = new Date();
+
+    (changes || []).forEach(ch => {
+      const key = `${ch.date}_${ch.hour}`;
+      const idx = rowIndexMap[key];
+
+      if (idx !== undefined) {
+        const oldRow = data[idx];
+        const oldStatus = oldRow[4];
+        if (oldStatus === ch.status) return;
+
+        if (oldStatus === 'BOOKED' && ch.status !== 'BOOKED') {
+          cancelledBookings.push({
+            date: ch.date,
+            hour: ch.hour,
+            trainerName: oldRow[6]
+          });
+        }
+
+        undoEntries.push({
+          key,
+          date: ch.date,
+          hour: ch.hour,
+          beforeStatus: oldStatus,
+          beforeTrainerId: oldRow[5] || '',
+          beforeTrainerName: oldRow[6] || '',
+          beforeCourseName: oldRow[7] || '未定',
+          expectedAfterStatus: ch.status,
+          expectedAfterTrainerId: ''
+        });
+
+        data[idx][4] = ch.status;
+        data[idx][5] = '';
+        data[idx][6] = '';
+        data[idx][7] = '未定';
+        data[idx][8] = now;
+      } else if (ch.status === 'OPEN') {
+        undoEntries.push({
+          key,
+          date: ch.date,
+          hour: ch.hour,
+          beforeStatus: 'BLOCKED',
+          beforeTrainerId: '',
+          beforeTrainerName: '',
+          beforeCourseName: '未定',
+          expectedAfterStatus: 'OPEN',
+          expectedAfterTrainerId: ''
+        });
+
+        data.push([
+          generateSchedId(),
+          groupId,
+          "'" + ch.date,
+          Number(ch.hour),
+          'OPEN',
+          '',
+          '',
+          '未定',
+          now,
+          ''
+        ]);
+      }
+    });
+
+    if (undoEntries.length > 0) {
+      sheet.getRange(1, 1, data.length, numCols).setValues(data);
+    }
+
+    const undoId = saveUndoSnapshot(groupId, userId, `調整 ${undoEntries.length} 個時段`, undoEntries);
+
+    if (!silentPush) {
+      if (cancelledBookings.length > 0) {
+        const cancelDesc = cancelledBookings.map(b => `${formatShortDate(b.date)} ${padHour(b.hour)} (${b.trainerName})`).join('、');
+        pushCompactTextToGroup(groupId, `⛔ 學生已將時段設回禁排並取消預約：${cancelDesc}`);
+      } else if (notifyGroup) {
+        pushCompactTextToGroup(groupId, `📅 ${user.displayName} 已更新 ${monthStr.replace('-', ' 年 ')} 月可排時段，請教練前往認領！`);
+      }
+    }
+
+    const res = apiGetMonthData(groupId, userId, user.displayName, monthStr, false);
+    if (undoId) {
+      res.undoId = undoId;
+      res.undoLabel = `已儲存 ${undoEntries.length} 項時段變更`;
+    }
+    return res;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function apiSaveScheduleSettings(groupId, userId, startHour, endHour, defaultWeeklyMax, dailyMax, trainerEmojis, currentMonthStr) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const user = getUser(groupId, userId);
+    if (!user || user.role !== 'student') throw new Error('僅限學生管理員可修改排課設定');
+
+    const sH = Math.max(0, Math.min(23, Number(startHour)));
+    const eH = Math.max(sH, Math.min(23, Number(endHour)));
+    const wMax = Math.max(0, Math.min(21, Number(defaultWeeklyMax)));
+    const dMax = Math.max(1, Math.min(8, Number(dailyMax)));
+
+    const sSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+    const sData = sSheet.getDataRange().getValues();
+    for (let i = 1; i < sData.length; i++) {
+      if (sData[i][1] === groupId && sData[i][4] === 'BOOKED') {
+        const hr = Number(sData[i][3]);
+        if (hr < sH || hr > eH) {
+          throw new Error(`${formatShortDate(formatDateCell(sData[i][2]))} ${padHour(hr)} 已有預約，請先取消該預約再縮短營業時段`);
+        }
+      }
+    }
+
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHED_CONFIG);
+    const data = sheet.getDataRange().getValues();
+    let targetRow = -1;
+    for (let i = 1; i < data.length; i++) {
+      if (data[i][0] === groupId) {
+        targetRow = i + 1;
+        break;
+      }
+    }
+    const rowVals = [groupId, sH, eH, wMax, dMax, '[]'];
+    if (targetRow > 0) {
+      sheet.getRange(targetRow, 1, 1, 6).setValues([rowVals]);
+    } else {
+      sheet.appendRow(rowVals);
+    }
+    invalidateConfigCache(groupId);
+
+    if (trainerEmojis && typeof trainerEmojis === 'object') {
+      const uSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
+      const uData = uSheet.getDataRange().getValues();
+      const usedSet = new Set();
+      Object.keys(trainerEmojis).forEach(uid => {
+        const em = String(trainerEmojis[uid] || '').trim();
+        if (em) {
+          if (usedSet.has(em)) throw new Error(`代表符號「${em}」重複設定，請為每位教練指定不同符號`);
+          usedSet.add(em);
+        }
+      });
+
+      for (let i = 1; i < uData.length; i++) {
+        if (uData[i][0] === groupId && trainerEmojis[uData[i][1]] !== undefined) {
+          const cleanEmoji = String(trainerEmojis[uData[i][1]] || '').trim();
+          uSheet.getRange(i + 1, 7).setValue(cleanEmoji);
+        }
+      }
+      invalidateUserCache(groupId);
+    }
+
+    return apiGetMonthData(groupId, userId, user.displayName, currentMonthStr, false);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function apiBookSlot(groupId, userId, displayName, monthStr, dateStr, hour, silentPush) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const user = ensureUserRegistered(groupId, userId, displayName);
+    const config = getScheduleConfig(groupId);
+    const weekStartStr = getSundayStr(parseYmd(dateStr));
+    const weeklyMax = getWeeklyMax(groupId, weekStartStr, config.defaultWeeklyMax);
+    const weekDates = getWeekDateList(weekStartStr);
+
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+    const data = sheet.getDataRange().getValues();
+    const numCols = Math.max(10, sheet.getLastColumn());
+
+    let targetIdx = -1;
+    let weeklyBookedCount = 0;
+    let dailyBookedCount = 0;
+
+    for (let i = 1; i < data.length; i++) {
+      while (data[i].length < numCols) data[i].push('');
+      const r = data[i];
+      if (r[1] !== groupId) continue;
+      const dStr = formatDateCell(r[2]);
+      const hr = Number(r[3]);
+      const st = r[4];
+
+      if (dStr === dateStr && hr === Number(hour)) {
+        targetIdx = i;
+      }
+      if (st === 'BOOKED') {
+        if (weekDates.includes(dStr)) weeklyBookedCount++;
+        if (dStr === dateStr) dailyBookedCount++;
+      }
+    }
+
+    if (targetIdx === -1 || data[targetIdx][4] !== 'OPEN') {
+      throw new Error('此時段已被搶走或尚未開放，畫面將自動刷新。');
+    }
+    if (weeklyBookedCount >= weeklyMax) {
+      throw new Error(`該週已達上限（${weeklyMax} 堂），無法再預約。`);
+    }
+    if (dailyBookedCount >= config.dailyMax) {
+      throw new Error(`當日已達單日上限（${config.dailyMax} 堂），請改選其他日期。`);
+    }
+
+    const oldRow = data[targetIdx];
+    const undoEntries = [{
+      key: `${dateStr}_${hour}`,
+      date: dateStr,
+      hour: Number(hour),
+      beforeStatus: 'OPEN',
+      beforeTrainerId: '',
+      beforeTrainerName: '',
+      beforeCourseName: oldRow[7] || '未定',
+      expectedAfterStatus: 'BOOKED',
+      expectedAfterTrainerId: user.userId
+    }];
+
+    data[targetIdx][4] = 'BOOKED';
+    data[targetIdx][5] = user.userId;
+    data[targetIdx][6] = user.displayName;
+    data[targetIdx][7] = '未定';
+    data[targetIdx][8] = new Date();
+
+    sheet.getRange(1, 1, data.length, numCols).setValues(data);
+
+    const label = `認領 ${formatShortDate(dateStr)} ${padHour(hour)}`;
+    const undoId = saveUndoSnapshot(groupId, user.userId, label, undoEntries);
+    const tag = user.avatarEmoji || user.displayName;
+
+    if (!silentPush) {
+      pushCompactTextToGroup(
+        groupId,
+        `✅ 新預約：${tag} 認領 ${formatShortDate(dateStr)} ${padHour(hour)}（本週 ${weeklyBookedCount + 1}/${weeklyMax} 堂）`
+      );
+    }
+
+    const res = apiGetMonthData(groupId, userId, user.displayName, monthStr, false);
+    res.undoId = undoId;
+    res.undoLabel = `已${label}`;
+    return res;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDateStr, oldHour, newDateStr, newHour, silentPush) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const user = ensureUserRegistered(groupId, userId, displayName);
+    const config = getScheduleConfig(groupId);
+    const targetWeekStart = getSundayStr(parseYmd(newDateStr || oldDateStr));
+    const weeklyMax = getWeeklyMax(groupId, targetWeekStart, config.defaultWeeklyMax);
+    const weekDates = getWeekDateList(targetWeekStart);
+
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+    const data = sheet.getDataRange().getValues();
+    const numCols = Math.max(10, sheet.getLastColumn());
+
+    let oldIdx = -1;
+    let newIdx = -1;
+    let weeklyBookedExclOld = 0;
+    let newDayBookedExclOld = 0;
+
+    for (let i = 1; i < data.length; i++) {
+      while (data[i].length < numCols) data[i].push('');
+      const r = data[i];
+      if (r[1] !== groupId) continue;
+      const dStr = formatDateCell(r[2]);
+      const hr = Number(r[3]);
+      const st = r[4];
+
+      const isOld = (dStr === oldDateStr && hr === Number(oldHour));
+      const isNew = newDateStr && (dStr === newDateStr && hr === Number(newHour));
+
+      if (isOld) oldIdx = i;
+      if (isNew) newIdx = i;
+
+      if (st === 'BOOKED' && !isOld) {
+        if (weekDates.includes(dStr)) weeklyBookedExclOld++;
+        if (newDateStr && dStr === newDateStr) newDayBookedExclOld++;
+      }
+    }
+
+    if (oldIdx === -1 || data[oldIdx][4] !== 'BOOKED') {
+      throw new Error('找不到原預約紀錄，可能已被取消。');
+    }
+    const oldRow = data[oldIdx];
+    if (oldRow[5] !== user.userId && user.role !== 'student') {
+      throw new Error('僅限原預約教練或學生管理員可異動此時段。');
+    }
+
+    const now = new Date();
+    const trainerName = oldRow[6] || user.displayName;
+    const trainerId = oldRow[5] || user.userId;
+    const tUser = trainerId ? getUser(groupId, trainerId) : null;
+    const tag = (tUser && tUser.avatarEmoji) ? tUser.avatarEmoji : trainerName;
+    const undoEntries = [];
+    let actionLabel = '';
+
+    if (newDateStr) {
+      if (newIdx === -1 || data[newIdx][4] !== 'OPEN') {
+        throw new Error('目標新時段已被佔用或未開放。');
+      }
+      if (weeklyBookedExclOld >= weeklyMax) {
+        throw new Error(`目標週次已達每週上限（${weeklyMax} 堂）。`);
+      }
+      if (newDayBookedExclOld >= config.dailyMax) {
+        throw new Error(`目標日期已達單日上限（${config.dailyMax} 堂）。`);
+      }
+
+      undoEntries.push({
+        key: `${oldDateStr}_${oldHour}`,
+        date: oldDateStr,
+        hour: Number(oldHour),
+        beforeStatus: 'BOOKED',
+        beforeTrainerId: trainerId,
+        beforeTrainerName: trainerName,
+        beforeCourseName: oldRow[7] || '未定',
+        expectedAfterStatus: 'OPEN',
+        expectedAfterTrainerId: ''
+      });
+      undoEntries.push({
+        key: `${newDateStr}_${newHour}`,
+        date: newDateStr,
+        hour: Number(newHour),
+        beforeStatus: 'OPEN',
+        beforeTrainerId: '',
+        beforeTrainerName: '',
+        beforeCourseName: data[newIdx][7] || '未定',
+        expectedAfterStatus: 'BOOKED',
+        expectedAfterTrainerId: trainerId
+      });
+
+      data[oldIdx][4] = 'OPEN';
+      data[oldIdx][5] = '';
+      data[oldIdx][6] = '';
+      data[oldIdx][7] = '未定';
+      data[oldIdx][8] = now;
+
+      data[newIdx][4] = 'BOOKED';
+      data[newIdx][5] = trainerId;
+      data[newIdx][6] = trainerName;
+      data[newIdx][7] = '未定';
+      data[newIdx][8] = now;
+
+      sheet.getRange(1, 1, data.length, numCols).setValues(data);
+      actionLabel = `改期 ${formatShortDate(oldDateStr)} ${padHour(oldHour)} → ${formatShortDate(newDateStr)} ${padHour(newHour)}`;
+
+      if (!silentPush) {
+        pushCompactTextToGroup(
+          groupId,
+          `🔄 改期異動：${tag} 將 ${formatShortDate(oldDateStr)} ${padHour(oldHour)} 改至 ${formatShortDate(newDateStr)} ${padHour(newHour)}`
+        );
+      }
+    } else {
+      undoEntries.push({
+        key: `${oldDateStr}_${oldHour}`,
+        date: oldDateStr,
+        hour: Number(oldHour),
+        beforeStatus: 'BOOKED',
+        beforeTrainerId: trainerId,
+        beforeTrainerName: trainerName,
+        beforeCourseName: oldRow[7] || '未定',
+        expectedAfterStatus: 'OPEN',
+        expectedAfterTrainerId: ''
+      });
+
+      data[oldIdx][4] = 'OPEN';
+      data[oldIdx][5] = '';
+      data[oldIdx][6] = '';
+      data[oldIdx][7] = '未定';
+      data[oldIdx][8] = now;
+
+      sheet.getRange(1, 1, data.length, numCols).setValues(data);
+      actionLabel = `取消 ${formatShortDate(oldDateStr)} ${padHour(oldHour)}`;
+
+      if (!silentPush) {
+        pushCompactTextToGroup(
+          groupId,
+          `❌ 取消釋出：${tag} 取消了 ${formatShortDate(oldDateStr)} ${padHour(oldHour)}（額度已釋出）`
+        );
+      }
+    }
+
+    const undoId = saveUndoSnapshot(groupId, user.userId, actionLabel, undoEntries);
+    const res = apiGetMonthData(groupId, userId, user.displayName, monthStr, false);
+    res.undoId = undoId;
+    res.undoLabel = `已${actionLabel}`;
+    return res;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ==========================================
+// 8. 雙模式純文字匯出（範本一）與 衝突隔離預檢匯入（含覆蓋警告與快照復原）
+// ==========================================
+function generateFormattedMonthText(groupId, monthStr, includeOpen) {
+  const config = getScheduleConfig(groupId);
+  const groupUsers = getActiveGroupUsers(groupId);
+  const tagMap = {};
+  groupUsers.forEach(u => {
+    tagMap[u.userId] = u.avatarEmoji || u.displayName;
+  });
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+  const data = sheet.getDataRange().getValues();
+  return generateFormattedMonthTextFromRows(data, groupId, monthStr, includeOpen, config, tagMap);
+}
+
+function generateFormattedMonthTextFromRows(data, groupId, monthStr, includeOpen, config, tagMap) {
+  const showOpen = includeOpen !== false;
+  const monthDates = getMonthDateList(monthStr);
+  const byDate = {};
+  const dayNotes = {};
+
+  for (let i = 1; i < data.length; i++) {
+    const r = data[i];
+    if (r[1] !== groupId) continue;
+    const dStr = formatDateCell(r[2]);
+    if (!monthDates.includes(dStr)) continue;
+    const st = r[4];
+    const hr = Number(r[3]);
+
+    if (st === 'DAY_NOTE' && hr === -1) {
+      dayNotes[dStr] = r[7] || '';
+      continue;
+    }
+    if (st === 'BOOKED' || (showOpen && st === 'OPEN')) {
+      if (!byDate[dStr]) byDate[dStr] = [];
+      const tId = r[5] || '';
+      const tTag = (tId && tagMap[tId]) ? tagMap[tId] : (r[6] || '');
+      byDate[dStr].push({ hour: hr, status: st, tag: tTag });
+    }
+  }
+
+  const mNum = Number(monthStr.split('-')[1]);
+  const modeTag = showOpen ? '含待認領空檔' : '僅已排定課程';
+  const lines = [
+    `🗓️ ${mNum}月訓練行事曆（${monthStr}｜${modeTag}）`,
+    `⚠️ 每週最多 ${config.defaultWeeklyMax} 堂｜單日最多 ${config.dailyMax} 堂`,
+    ''
+  ];
+
+  const weeks = [];
+  let curWeek = null;
+  monthDates.forEach(dStr => {
+    const sun = getSundayStr(parseYmd(dStr));
+    if (!curWeek || curWeek.weekStart !== sun) {
+      curWeek = { weekStart: sun, dates: [] };
+      weeks.push(curWeek);
+    }
+    curWeek.dates.push(dStr);
+  });
+
+  const dayNames = ['日', '一', '二', '三', '四', '五', '六'];
+
+  weeks.forEach((wk, wIdx) => {
+    const weekLines = [];
+    wk.dates.forEach(dStr => {
+      const p = dStr.split('-').map(Number);
+      const dow = new Date(p[0], p[1] - 1, p[2], 12, 0, 0).getDay();
+      const dateHeader = `📅 ${p[1]}/${p[2]}（${dayNames[dow]}）`;
+
+      if (dayNotes[dStr]) {
+        weekLines.push(`${dateHeader}${dayNotes[dStr]}`);
+        return;
+      }
+
+      const items = (byDate[dStr] || []).sort((a, b) => a.hour - b.hour);
+      if (items.length === 0) return;
+
+      weekLines.push(dateHeader);
+      items.forEach(it => {
+        const slotVal = it.status === 'BOOKED' ? `${padHour(it.hour)} ${it.tag}` : `${padHour(it.hour)} 🟢`;
+        weekLines.push(`  • ${slotVal}`);
+      });
+    });
+
+    if (weekLines.length > 0) {
+      lines.push(`【第 ${wIdx + 1} 週】`);
+      weekLines.forEach(l => lines.push(l));
+      lines.push('');
+    }
+  });
+
+  if (lines.length <= 3) {
+    lines.push(showOpen ? '（本月尚無開放或已排時段）' : '（本月尚無已排定課程）');
+  }
+
+  return lines.join('\n').trim();
+}
+
+function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRun, silentPush) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    const user = getUser(groupId, userId);
+    if (!user || user.role !== 'student') throw new Error('僅限學生管理員可執行課表匯入');
+
+    const text = String(rawText || '').trim();
+    if (!text) throw new Error('請貼上要匯入的課表文字');
+
+    let targetYear = Number((fallbackMonthStr || '').split('-')[0]) || new Date().getFullYear();
+    let targetMonth = Number((fallbackMonthStr || '').split('-')[1]) || (new Date().getMonth() + 1);
+
+    const ymMatch = text.match(/(20\d{2})[-\/年](\d{1,2})/);
+    if (ymMatch) {
+      targetYear = Number(ymMatch[1]);
+      targetMonth = Number(ymMatch[2]);
+    } else {
+      const mOnlyMatch = text.match(/(\d{1,2})\s*月/);
+      if (mOnlyMatch) targetMonth = Number(mOnlyMatch[1]);
+    }
+    const resolvedMonthStr = `${targetYear}-${String(targetMonth).padStart(2, '0')}`;
+
+    const groupUsers = getActiveGroupUsers(groupId);
+    const trainers = groupUsers.filter(u => u.role === 'trainer');
+    const lookupList = [];
+    trainers.forEach(t => {
+      if (t.avatarEmoji) lookupList.push({ token: t.avatarEmoji, trainer: t });
+      if (t.displayName) lookupList.push({ token: t.displayName, trainer: t });
+    });
+    lookupList.sort((a, b) => b.token.length - a.token.length);
+
+    function resolveTrainer(rawTag) {
+      const clean = String(rawTag || '').trim();
+      if (!clean || clean === '🟢' || clean === '待認領' || clean === '空檔') {
+        return { isOpen: true };
+      }
+      for (let i = 0; i < lookupList.length; i++) {
+        if (clean.includes(lookupList[i].token)) {
+          return { isOpen: false, trainer: lookupList[i].trainer };
+        }
+      }
+      return { unknown: clean };
+    }
+
+    const config = getScheduleConfig(groupId);
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+    const sheetData = sheet.getDataRange().getValues();
+    const numCols = Math.max(10, sheet.getLastColumn());
+
+    const dbSlots = {};
+    for (let i = 1; i < sheetData.length; i++) {
+      while (sheetData[i].length < numCols) sheetData[i].push('');
+      const r = sheetData[i];
+      if (r[1] !== groupId) continue;
+      const dStr = formatDateCell(r[2]);
+      const hr = Number(r[3]);
+      dbSlots[`${dStr}_${hr}`] = {
+        idx: i,
+        status: r[4],
+        trainerId: r[5] || '',
+        trainerName: r[6] || '',
+        courseName: r[7] || '未定'
+      };
+    }
+
+    const lines = text.split(/\r?\n/);
+    const errors = [];
+    const warnings = [];
+    const parsedSlots = [];
+    const parsedDayNotes = [];
+    const seenKeys = new Set();
+    let currentDateStr = '';
+    let currentShortDate = '';
+
+    lines.forEach((rawLine, idx) => {
+      const lineNo = idx + 1;
+      const line = rawLine.trim();
+      if (!line) return;
+
+      if (line.startsWith('🗓') || line.startsWith('⚠') || /^【?第\s*[一二三四五六\d]+\s*週】?/.test(line)) {
+        currentDateStr = '';
+        return;
+      }
+
+      let rest = '';
+      const noIconLine = line.replace(/^📅\s*/, '');
+      const dateMatch = noIconLine.match(/^(\d{1,2})\/(\d{1,2})(?:\s*[（(]?[日一二三四五六][）)]?)?\s*[｜|]?\s*(.*)$/);
+
+      if (dateMatch) {
+        const m = Number(dateMatch[1]);
+        const d = Number(dateMatch[2]);
+        currentDateStr = `${targetYear}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+        currentShortDate = `${m}/${d}`;
+        rest = dateMatch[3].trim();
+        if (!rest) return;
+      } else if (currentDateStr && (/^[•\-*▪▸↳｜|]/.test(line) || /^\d{1,2}:\d{2}/.test(line))) {
+        rest = line.replace(/^[•\-*▪▸↳｜|]+\s*/, '').trim();
+      } else {
+        return;
+      }
+
+      if (!rest || !currentDateStr) return;
+
+      if (!/\d{1,2}:\d{2}/.test(rest)) {
+        parsedDayNotes.push({ date: currentDateStr, note: rest });
+        return;
+      }
+
+      const segments = rest.split(/[｜|]/);
+      segments.forEach(seg => {
+        const s = seg.trim();
+        if (!s) return;
+        const timeMatch = s.match(/^(\d{1,2}):(\d{2})\s*(.*)$/);
+        if (!timeMatch) {
+          errors.push(`第 ${lineNo} 行（${currentShortDate}）：無法辨識時段格式「${s}」`);
+          return;
+        }
+        const hr = Number(timeMatch[1]);
+        const min = Number(timeMatch[2]);
+        const tagPart = timeMatch[3].trim();
+
+        if (min !== 0 || hr < config.startHour || hr > config.endHour) {
+          errors.push(`第 ${lineNo} 行（${currentShortDate} ${padHour(hr)}）：超出設定排課時間（${padHour(config.startHour)}～${padHour(config.endHour)}）`);
+          return;
+        }
+
+        const key = `${currentDateStr}_${hr}`;
+        if (seenKeys.has(key)) {
+          errors.push(`第 ${lineNo} 行（${currentShortDate} ${padHour(hr)}）：重複出現相同日期與時間`);
+          return;
+        }
+        seenKeys.add(key);
+
+        const resolved = resolveTrainer(tagPart);
+        if (resolved.unknown) {
+          errors.push(`第 ${lineNo} 行（${currentShortDate} ${padHour(hr)}）：找不到「${resolved.unknown}」對應的教練，請教練先在月曆點擊「🎨 我的符號」設定`);
+          return;
+        }
+
+        const existing = dbSlots[key];
+        if (!existing || (existing.status !== 'OPEN' && existing.status !== 'BOOKED')) {
+          errors.push(`第 ${lineNo} 行（${currentShortDate} ${padHour(hr)}）：此時段目前為「禁排（未開放）」，不可安排`);
+          return;
+        }
+
+        if (existing.status === 'BOOKED') {
+          if (resolved.isOpen) {
+            warnings.push(`${currentShortDate} ${padHour(hr)} 原由「${existing.trainerName}」預約，將退回待認領`);
+          } else if (existing.trainerId !== resolved.trainer.userId) {
+            warnings.push(`${currentShortDate} ${padHour(hr)} 將由「${existing.trainerName}」改為「${resolved.trainer.displayName}」`);
+          }
+        }
+
+        if (resolved.isOpen) {
+          parsedSlots.push({ date: currentDateStr, hour: hr, status: 'OPEN', trainerId: '', trainerName: '', lineNo });
+        } else {
+          parsedSlots.push({
+            date: currentDateStr,
+            hour: hr,
+            status: 'BOOKED',
+            trainerId: resolved.trainer.userId,
+            trainerName: resolved.trainer.displayName,
+            lineNo
+          });
+        }
+      });
+    });
+
+    if (parsedSlots.length === 0 && parsedDayNotes.length === 0 && errors.length === 0) {
+      errors.push('未偵測到任何有效的日期與時間（範例格式：📅 11/3（二）換行 • 14:00 🧚‍♀️）');
+    }
+
+    if (errors.length === 0) {
+      const simulated = {};
+      Object.keys(dbSlots).forEach(k => {
+        if (dbSlots[k].status === 'BOOKED') simulated[k] = 'BOOKED';
+      });
+      parsedSlots.forEach(ps => {
+        const k = `${ps.date}_${ps.hour}`;
+        if (ps.status === 'BOOKED') simulated[k] = 'BOOKED';
+        else delete simulated[k];
+      });
+
+      const dayCounts = {};
+      const weekCounts = {};
+      Object.keys(simulated).forEach(k => {
+        const dStr = k.split('_')[0];
+        dayCounts[dStr] = (dayCounts[dStr] || 0) + 1;
+        const wk = getSundayStr(parseYmd(dStr));
+        weekCounts[wk] = (weekCounts[wk] || 0) + 1;
+      });
+
+      Object.keys(dayCounts).forEach(dStr => {
+        if (dayCounts[dStr] > config.dailyMax) {
+          errors.push(`單日上限衝突：${formatShortDate(dStr)} 共排了 ${dayCounts[dStr]} 堂，超過單日上限（${config.dailyMax} 堂）`);
+        }
+      });
+
+      Object.keys(weekCounts).forEach(wk => {
+        const wMax = getWeeklyMax(groupId, wk, config.defaultWeeklyMax);
+        if (weekCounts[wk] > wMax) {
+          errors.push(`每週上限衝突：${formatShortDate(wk)} 當週共排了 ${weekCounts[wk]} 堂，超過該週上限（${wMax} 堂）`);
+        }
+      });
+    }
+
+    if (errors.length > 0) {
+      return {
+        valid: false,
+        errors: errors,
+        warnings: warnings,
+        summary: `檢核發現 ${errors.length} 項衝突，尚未寫入任何資料`
+      };
+    }
+
+    if (dryRun) {
+      const bookedCount = parsedSlots.filter(x => x.status === 'BOOKED').length;
+      const openCount = parsedSlots.filter(x => x.status === 'OPEN').length;
+      return {
+        valid: true,
+        errors: [],
+        warnings: warnings,
+        summary: `檢核通過！共 ${bookedCount} 堂已認領、${openCount} 堂待認領，無上限衝突，可安全匯入。`
+      };
+    }
+
+    const now = new Date();
+    const undoEntries = [];
+
+    parsedSlots.forEach(ps => {
+      const key = `${ps.date}_${ps.hour}`;
+      const existing = dbSlots[key];
+      if (existing) {
+        if (existing.status !== ps.status || existing.trainerId !== ps.trainerId) {
+          undoEntries.push({
+            key,
+            date: ps.date,
+            hour: ps.hour,
+            beforeStatus: existing.status,
+            beforeTrainerId: existing.trainerId,
+            beforeTrainerName: existing.trainerName,
+            beforeCourseName: existing.courseName,
+            expectedAfterStatus: ps.status,
+            expectedAfterTrainerId: ps.trainerId
+          });
+        }
+        const idx = existing.idx;
+        sheetData[idx][4] = ps.status;
+        sheetData[idx][5] = ps.trainerId;
+        sheetData[idx][6] = ps.trainerName;
+        sheetData[idx][7] = '未定';
+        sheetData[idx][8] = now;
+      }
+    });
+
+    parsedDayNotes.forEach(dn => {
+      const key = `${dn.date}_-1`;
+      const existing = dbSlots[key];
+      if (existing) {
+        const idx = existing.idx;
+        sheetData[idx][4] = 'DAY_NOTE';
+        sheetData[idx][5] = '';
+        sheetData[idx][6] = '';
+        sheetData[idx][7] = dn.note;
+        sheetData[idx][8] = now;
+      } else {
+        sheetData.push([generateSchedId(), groupId, "'" + dn.date, -1, 'DAY_NOTE', '', '', dn.note, now, '']);
+      }
+    });
+
+    sheet.getRange(1, 1, sheetData.length, numCols).setValues(sheetData);
+    const undoId = saveUndoSnapshot(groupId, userId, `匯入 ${resolvedMonthStr} 課表`, undoEntries);
+
+    if (!silentPush) {
+      pushCompactTextToGroup(
+        groupId,
+        `📥 ${user.displayName} 已匯入並更新 ${resolvedMonthStr.replace('-', ' 年 ')} 月課表`
+      );
+    }
+
+    const updatedMonth = apiGetMonthData(groupId, userId, user.displayName, resolvedMonthStr, false);
+    if (undoId) {
+      updatedMonth.undoId = undoId;
+      updatedMonth.undoLabel = `已匯入 ${resolvedMonthStr} 課表`;
+    }
+    return {
+      valid: true,
+      errors: [],
+      warnings: warnings,
+      summary: '✅ 課表已成功匯入並同步更新！',
+      monthData: updatedMonth
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
