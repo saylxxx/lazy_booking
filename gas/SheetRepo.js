@@ -15,6 +15,10 @@ function markScheduleDeducted(groupId, scheduleId, txId) {
   for (let i = 1; i < data.length; i++) {
     if (data[i][1] === groupId && data[i][0] === scheduleId) {
       sheet.getRange(i + 1, 10).setValue(txId);
+      const dStr = formatDateCell(data[i][2]);
+      if (dStr && dStr.length >= 7) {
+        invalidateMonthCache(groupId, dStr.slice(0, 7), { dateStr: dStr });
+      }
       break;
     }
   }
@@ -23,12 +27,322 @@ function markScheduleDeducted(groupId, scheduleId, txId) {
 function clearScheduleDeductedByTx(groupId, txId) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
   const data = sheet.getDataRange().getValues();
+  const affectedDates = [];
   for (let i = 1; i < data.length; i++) {
     if (data[i][1] === groupId && data[i][9] === txId) {
       sheet.getRange(i + 1, 10).setValue('');
+      const dStr = formatDateCell(data[i][2]);
+      if (dStr && dStr.length >= 7) {
+        affectedDates.push(dStr);
+      }
       break;
     }
   }
+  affectedDates.forEach(dStr => {
+    invalidateMonthCache(groupId, dStr.slice(0, 7), { dateStr: dStr });
+  });
+}
+
+// ==========================================
+// 月曆查詢快取與 Schedules 局部讀寫引擎
+// ==========================================
+function shiftYearMonth(yearMonth, deltaMonths) {
+  const parts = String(yearMonth || '').split('-').map(Number);
+  if (parts.length < 2 || !parts[0] || !parts[1]) {
+    const nowYm = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+    return shiftYearMonth(nowYm, deltaMonths);
+  }
+  const d = new Date(parts[0], parts[1] - 1 + Number(deltaMonths || 0), 1, 12, 0, 0);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function getMonthCacheKey(groupId, yearMonth) {
+  return `cal_month_${groupId}_${yearMonth}`;
+}
+
+function getCachedMonthPayload(groupId, yearMonth) {
+  if (!groupId || !yearMonth) return null;
+  try {
+    const raw = CacheService.getScriptCache().get(getMonthCacheKey(groupId, yearMonth));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return (parsed && typeof parsed === 'object') ? parsed : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function setCachedMonthPayload(groupId, yearMonth, data) {
+  if (!groupId || !yearMonth || !data || typeof data !== 'object') return false;
+  try {
+    // 嚴禁快取污染：只快取該群組共享資料，絕不寫入 currentUser、user 或個人 undoToken
+    const sanitized = {
+      hasStudent: !!data.hasStudent,
+      trainers: Array.isArray(data.trainers) ? data.trainers : [],
+      config: data.config || null,
+      monthStr: data.monthStr || yearMonth,
+      monthDates: Array.isArray(data.monthDates) ? data.monthDates : [],
+      weeklyLimits: data.weeklyLimits || {},
+      slots: data.slots || {},
+      dayNotes: data.dayNotes || {}
+    };
+    const serialized = JSON.stringify(sanitized);
+    const byteSize = Utilities.newBlob(serialized).getBytes().length;
+    if (byteSize >= 98000) {
+      return false;
+    }
+    CacheService.getScriptCache().put(getMonthCacheKey(groupId, yearMonth), serialized, 60);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function invalidateMonthCache(groupId, yearMonth, options) {
+  if (!groupId) return;
+  const opts = options || {};
+  const cache = CacheService.getScriptCache();
+  const targetMonths = new Set();
+
+  function addMonthWithAdj(ym, withAdj) {
+    if (!ym || ym.length < 7) return;
+    const cleanYm = String(ym).slice(0, 7);
+    targetMonths.add(cleanYm);
+    if (withAdj) {
+      targetMonths.add(shiftYearMonth(cleanYm, -1));
+      targetMonths.add(shiftYearMonth(cleanYm, 1));
+    }
+  }
+
+  function isBoundaryDate(dateStr) {
+    if (!dateStr || String(dateStr).length < 10) return false;
+    const dayNum = Number(String(dateStr).slice(8, 10));
+    return (dayNum >= 1 && dayNum <= 6) || (dayNum >= 25 && dayNum <= 31);
+  }
+
+  let needAdjacent = opts.includeAdjacent === true;
+  if (opts.dateStr && isBoundaryDate(opts.dateStr)) {
+    needAdjacent = true;
+  }
+  if (Array.isArray(opts.dates) && opts.dates.some(isBoundaryDate)) {
+    needAdjacent = true;
+  }
+
+  if (yearMonth) {
+    addMonthWithAdj(yearMonth, needAdjacent);
+  } else if (opts.dateStr && String(opts.dateStr).length >= 7) {
+    addMonthWithAdj(String(opts.dateStr).slice(0, 7), needAdjacent);
+  } else {
+    const todayYm = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+    addMonthWithAdj(todayYm, true);
+  }
+
+  if (Array.isArray(opts.months)) {
+    opts.months.forEach(m => addMonthWithAdj(m, needAdjacent));
+  }
+  if (Array.isArray(opts.dates)) {
+    opts.dates.forEach(d => {
+      if (d && String(d).length >= 7) {
+        addMonthWithAdj(String(d).slice(0, 7), isBoundaryDate(d) || opts.includeAdjacent === true);
+      }
+    });
+  }
+
+  const keys = Array.from(targetMonths).map(ym => getMonthCacheKey(groupId, ym));
+  if (keys.length === 0) return;
+  try {
+    cache.removeAll(keys);
+  } catch (e) {
+    keys.forEach(k => {
+      try { cache.remove(k); } catch (err) {}
+    });
+  }
+}
+
+function normalizeScheduleRow(groupId, recordOrRow, lastCol, existingRow) {
+  const numCols = Math.max(10, Number(lastCol) || 10);
+  const now = new Date();
+  let row;
+
+  if (Array.isArray(recordOrRow)) {
+    row = recordOrRow.slice();
+    row[0] = row[0] || (existingRow ? existingRow[0] : generateSchedId());
+    row[1] = groupId;
+    const formattedDate = formatDateCell(row[2]);
+    row[2] = formattedDate ? ("'" + formattedDate) : '';
+    row[3] = Number(row[3]);
+    row[8] = row[8] || now;
+    if (row[9] === undefined) row[9] = existingRow ? (existingRow[9] || '') : '';
+  } else {
+    const rec = recordOrRow || {};
+    const targetHour = (rec.hour !== undefined) ? Number(rec.hour) : Number(rec.timeSlot);
+    const formattedDate = formatDateCell(rec.date);
+    row = [
+      rec.scheduleId || (existingRow ? existingRow[0] : generateSchedId()),
+      groupId,
+      formattedDate ? ("'" + formattedDate) : '',
+      targetHour,
+      rec.status !== undefined ? rec.status : (existingRow ? existingRow[4] : 'OPEN'),
+      rec.trainerId !== undefined ? rec.trainerId : (existingRow ? existingRow[5] : ''),
+      rec.trainerName !== undefined ? rec.trainerName : (existingRow ? existingRow[6] : ''),
+      rec.courseName !== undefined ? rec.courseName : (existingRow ? existingRow[7] : '未定'),
+      rec.updatedAt || now,
+      rec.deductedTxId !== undefined ? rec.deductedTxId : (existingRow ? existingRow[9] : '')
+    ];
+  }
+
+  while (row.length < numCols) {
+    const idx = row.length;
+    row.push((existingRow && existingRow[idx] !== undefined) ? existingRow[idx] : '');
+  }
+  return row.slice(0, numCols);
+}
+
+function getScheduleRowsByMonth(groupId, yearMonth) {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+  if (!sheet) {
+    return { rows: [], rowIndices: [], isContiguous: true, startRow: 0, numRows: 0 };
+  }
+  const data = sheet.getDataRange().getValues();
+  const rows = [];
+  const rowIndices = [];
+
+  for (let i = 1; i < data.length; i++) {
+    const r = data[i];
+    if (r[1] !== groupId) continue;
+    const dStr = formatDateCell(r[2]);
+    if (dStr.slice(0, 7) === yearMonth) {
+      rows.push(r);
+      rowIndices.push(i + 1);
+    }
+  }
+
+  const numRows = rowIndices.length;
+  const startRow = numRows > 0 ? rowIndices[0] : 0;
+  const isContiguous = numRows <= 1 || (rowIndices[numRows - 1] - rowIndices[0] + 1 === numRows);
+
+  return {
+    rows: rows,
+    rowIndices: rowIndices,
+    isContiguous: isContiguous,
+    startRow: startRow,
+    numRows: numRows
+  };
+}
+
+function upsertScheduleRow(groupId, slotRecord, context) {
+  const sheet = (context && context.sheet) || SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+  const data = (context && Array.isArray(context.data)) ? context.data : sheet.getDataRange().getValues();
+  const lastCol = Math.max(10, (context && context.lastCol) || sheet.getLastColumn());
+  const targetDate = formatDateCell(slotRecord.date);
+  const targetHour = (slotRecord.hour !== undefined) ? Number(slotRecord.hour) : Number(slotRecord.timeSlot);
+
+  let foundIdx = -1;
+  for (let i = 1; i < data.length; i++) {
+    if (data[i][1] === groupId && formatDateCell(data[i][2]) === targetDate && Number(data[i][3]) === targetHour) {
+      foundIdx = i;
+      break;
+    }
+  }
+
+  if (foundIdx !== -1) {
+    const rowIndex = foundIdx + 1;
+    const newRow = normalizeScheduleRow(groupId, slotRecord, lastCol, data[foundIdx]);
+    sheet.getRange(rowIndex, 1, 1, lastCol).setValues([newRow]);
+    if (context && Array.isArray(context.data)) {
+      context.data[foundIdx] = newRow;
+    }
+    return { rowIndex: rowIndex, created: false, scheduleId: newRow[0], row: newRow };
+  }
+
+  const newRow = normalizeScheduleRow(groupId, slotRecord, lastCol, null);
+  sheet.appendRow(newRow);
+  if (context && Array.isArray(context.data)) {
+    context.data.push(newRow);
+  }
+  return { rowIndex: sheet.getLastRow(), created: true, scheduleId: newRow[0], row: newRow };
+}
+
+function replaceMonthScheduleRows(groupId, yearMonth, newMonthRows) {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+  const data = sheet.getDataRange().getValues();
+  const lastCol = Math.max(10, sheet.getLastColumn());
+  const normalizedRows = (newMonthRows || []).map(item => normalizeScheduleRow(groupId, item, lastCol, null));
+
+  const rowIndices = [];
+  const targetIdxSet = new Set();
+  for (let i = 1; i < data.length; i++) {
+    if (data[i][1] === groupId && formatDateCell(data[i][2]).slice(0, 7) === yearMonth) {
+      rowIndices.push(i + 1);
+      targetIdxSet.add(i);
+    }
+  }
+
+  const oldCount = rowIndices.length;
+  const newCount = normalizedRows.length;
+  const isContiguous = oldCount <= 1 || (rowIndices[oldCount - 1] - rowIndices[0] + 1 === oldCount);
+
+  // 情境 1：原本該月份無資料列，直接批次附加於表尾
+  if (oldCount === 0) {
+    if (newCount > 0) {
+      const appendStart = Math.max(2, sheet.getLastRow() + 1);
+      sheet.getRange(appendStart, 1, newCount, lastCol).setValues(normalizedRows);
+    }
+    return { strategy: 'append', written: newCount, oldCount: 0 };
+  }
+
+  // 情境 2：該月份在表中為完全連續區間，原位覆寫並僅對差額執行一次增刪
+  if (isContiguous) {
+    const startRow = rowIndices[0];
+    const lastUsedRow = sheet.getLastRow();
+
+    if (newCount === 0) {
+      if (startRow + oldCount - 1 >= lastUsedRow) {
+        sheet.getRange(startRow, 1, oldCount, lastCol).clearContent();
+      } else {
+        sheet.deleteRows(startRow, oldCount);
+      }
+    } else if (newCount === oldCount) {
+      sheet.getRange(startRow, 1, newCount, lastCol).setValues(normalizedRows);
+    } else if (newCount < oldCount) {
+      sheet.getRange(startRow, 1, newCount, lastCol).setValues(normalizedRows);
+      const delStart = startRow + newCount;
+      const delCount = oldCount - newCount;
+      if (delStart + delCount - 1 >= lastUsedRow) {
+        sheet.getRange(delStart, 1, delCount, lastCol).clearContent();
+      } else {
+        sheet.deleteRows(delStart, delCount);
+      }
+    } else {
+      const extra = newCount - oldCount;
+      sheet.insertRowsAfter(startRow + oldCount - 1, extra);
+      sheet.getRange(startRow, 1, newCount, lastCol).setValues(normalizedRows);
+    }
+    return { strategy: 'contiguous', written: newCount, oldCount: oldCount };
+  }
+
+  // 情境 3：列號離散分布，記憶體內重組後單次批次 setValues 覆寫並清除尾部多餘空白列
+  const headerRow = data[0].slice();
+  while (headerRow.length < lastCol) headerRow.push('');
+  const keptRows = [headerRow.slice(0, lastCol)];
+
+  for (let i = 1; i < data.length; i++) {
+    if (targetIdxSet.has(i)) continue;
+    const r = data[i].slice();
+    while (r.length < lastCol) r.push('');
+    const dStr = formatDateCell(r[2]);
+    if (dStr) r[2] = "'" + dStr;
+    keptRows.push(r.slice(0, lastCol));
+  }
+
+  normalizedRows.forEach(r => keptRows.push(r));
+
+  sheet.getRange(1, 1, keptRows.length, lastCol).setValues(keptRows);
+  if (data.length > keptRows.length) {
+    const trailingCount = data.length - keptRows.length;
+    sheet.getRange(keptRows.length + 1, 1, trailingCount, lastCol).clearContent();
+  }
+  return { strategy: 'non_contiguous_batch', written: newCount, oldCount: oldCount };
 }
 
 // ==========================================
@@ -400,16 +714,28 @@ function invalidateGroupCache(groupId) {
 
 function cleanupGroupData(groupId) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const affectedMonths = new Set();
   [SHEETS.LEDGER, SHEETS.USERS, SHEETS.COURSES, SHEETS.SCHEDULES, SHEETS.WEEKLY_RULES, SHEETS.SCHED_CONFIG].forEach(name => {
     const sheet = ss.getSheetByName(name);
     if (!sheet) return;
     const data = sheet.getDataRange().getValues();
     const gCol = (name === SHEETS.LEDGER) ? 2 : (name === SHEETS.SCHEDULES ? 1 : 0);
     for (let i = data.length - 1; i >= 1; i--) {
-      if (data[i][gCol] === groupId) sheet.deleteRow(i + 1);
+      if (data[i][gCol] === groupId) {
+        if (name === SHEETS.SCHEDULES) {
+          const dStr = formatDateCell(data[i][2]);
+          if (dStr && dStr.length >= 7) affectedMonths.add(dStr.slice(0, 7));
+        }
+        sheet.deleteRow(i + 1);
+      }
     }
   });
   invalidateGroupCache(groupId);
+  const todayYm = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+  invalidateMonthCache(groupId, todayYm, {
+    includeAdjacent: true,
+    months: Array.from(affectedMonths)
+  });
 }
 
 function ensureDefaultCourses(groupId) {

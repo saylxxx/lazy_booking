@@ -9,6 +9,13 @@ const state = {
   currentMonthStr: '',
   currentTab: '',
   monthData: null,
+  monthCache: {},
+  syncingSlots: new Set(),
+  activeWrites: 0,
+  prefetchTimer: null,
+  exportData: { withOpen: '', bookedOnly: '' },
+  exportLoading: false,
+  toastTimer: null,
   pendingChanges: {},
   pendingWeeklyOverrides: {},
   draftDailyMax: 2,
@@ -46,6 +53,146 @@ function getCurrentUser() {
 function isStudentView() {
   const u = getCurrentUser();
   return !!(u && u.role === 'student' && !state.previewAsTrainer);
+}
+
+function renderCalendar() {
+  renderAll();
+}
+
+function updateSyncBar() {
+  const bar = document.getElementById('syncStatusBar');
+  if (!bar) return;
+  bar.style.display = state.activeWrites > 0 ? 'flex' : 'none';
+}
+
+function showToast(message, type, durationMs) {
+  const el = document.getElementById('toastEl');
+  if (!el) return;
+  if (state.toastTimer) clearTimeout(state.toastTimer);
+  el.textContent = message || '';
+  el.className = 'toast show' + (type ? ' ' + type : '');
+  state.toastTimer = setTimeout(() => {
+    el.className = 'toast';
+  }, durationMs || 3500);
+}
+
+function getNextMonthStr(monthStr) {
+  const p = String(monthStr || '').split('-').map(Number);
+  if (p.length < 2 || !p[0] || !p[1]) return '';
+  const d = new Date(p[0], p[1], 1, 12, 0, 0);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function invalidateFrontendMonthCache(months, clearAll) {
+  if (clearAll) {
+    state.monthCache = {};
+    return;
+  }
+  if (Array.isArray(months) && months.length > 0) {
+    months.forEach(m => {
+      if (m) delete state.monthCache[String(m).slice(0, 7)];
+    });
+  } else if (state.currentMonthStr) {
+    delete state.monthCache[state.currentMonthStr];
+  }
+}
+
+function applyUpdatedSlots(updatedSlots, affectedMonths) {
+  if (Array.isArray(updatedSlots) && state.monthData && state.monthData.slots) {
+    updatedSlots.forEach(slot => {
+      if (!slot || !slot.date) return;
+      const key = `${slot.date}_${slot.hour}`;
+      if (state.monthData.slots[key] || slot.date.slice(0, 7) === state.monthData.monthStr) {
+        state.monthData.slots[key] = Object.assign({}, slot);
+      }
+    });
+  }
+  const toClear = new Set(Array.isArray(affectedMonths) ? affectedMonths : []);
+  if (state.currentMonthStr) toClear.add(state.currentMonthStr);
+  invalidateFrontendMonthCache(Array.from(toClear), false);
+}
+
+function rollbackSingleSlot(targetMonth, key, prevSlotSnapshot) {
+  if (state.monthData && state.monthData.monthStr === targetMonth && state.monthData.slots) {
+    if (prevSlotSnapshot) {
+      state.monthData.slots[key] = Object.assign({}, prevSlotSnapshot);
+    } else {
+      delete state.monthData.slots[key];
+    }
+  }
+  if (state.monthCache[targetMonth] && state.monthCache[targetMonth].slots) {
+    if (prevSlotSnapshot) {
+      state.monthCache[targetMonth].slots[key] = Object.assign({}, prevSlotSnapshot);
+    } else {
+      delete state.monthCache[targetMonth].slots[key];
+    }
+  }
+}
+
+function scheduleNextMonthPrefetch(currentMonthStr) {
+  if (state.prefetchTimer) {
+    clearTimeout(state.prefetchTimer);
+    state.prefetchTimer = null;
+  }
+  const nextYm = getNextMonthStr(currentMonthStr);
+  if (!nextYm) return;
+  const capturedGroupId = state.groupId;
+
+  state.prefetchTimer = setTimeout(async () => {
+    state.prefetchTimer = null;
+    if (state.activeWrites !== 0 || state.inFlight) return;
+    if (!capturedGroupId || state.groupId !== capturedGroupId) return;
+    if (state.monthCache[nextYm]) return;
+
+    try {
+      const data = await callGasApi('apiGetMonthData', {
+        displayName: state.displayName,
+        monthStr: nextYm,
+        autoJump: false
+      }, false);
+      if (data && !data.needSelectGroup && state.groupId === capturedGroupId && state.activeWrites === 0) {
+        state.monthCache[nextYm] = data;
+      }
+    } catch (e) {
+      // 靜默預載失敗不干擾使用者
+    }
+  }, 1800);
+}
+
+async function silentRefreshMonth(monthStr) {
+  const targetMonth = monthStr || state.currentMonthStr;
+  if (!targetMonth) return;
+  const capturedGroupId = state.groupId;
+  try {
+    const fresh = await callGasApi('apiGetMonthData', {
+      displayName: state.displayName,
+      monthStr: targetMonth,
+      autoJump: false
+    }, false);
+    if (!fresh || fresh.needSelectGroup || state.groupId !== capturedGroupId) return;
+
+    // 若使用者仍停留在該月且尚有其他正在同步中的格，保留那些格的樂觀狀態不被覆蓋
+    if (state.monthData && state.monthData.monthStr === targetMonth) {
+      if (state.syncingSlots.size > 0 && state.monthData.slots) {
+        state.syncingSlots.forEach(k => {
+          if (state.monthData.slots[k]) {
+            fresh.slots[k] = Object.assign({}, state.monthData.slots[k]);
+          }
+        });
+      }
+      if (state.syncingSlots.size === 0) {
+        state.monthCache[targetMonth] = fresh;
+      }
+      const hasUnsavedStudentEdits = Object.keys(state.pendingChanges).length > 0 || Object.keys(state.pendingWeeklyOverrides).length > 0;
+      if (!hasUnsavedStudentEdits) {
+        applyMonthData(fresh, false);
+      }
+    } else {
+      state.monthCache[targetMonth] = fresh;
+    }
+  } catch (e) {
+    // 背景靜默校準失敗時不阻斷畫面
+  }
 }
 
 function showLoading(show, title, sub, isError) {
@@ -243,20 +390,32 @@ window.addEventListener('DOMContentLoaded', initApp);
 // ==========================================
 // 資料載入與多群組選擇
 // ==========================================
-async function loadMonth(monthStr, autoJump) {
+async function loadMonth(monthStr, autoJump, options) {
+  const opts = options || {};
+  const skipCache = opts.skipCache === true;
   const prevBtn = document.getElementById('btnPrevMonth');
   const nextBtn = document.getElementById('btnNextMonth');
-  if (prevBtn) prevBtn.disabled = true;
-  if (nextBtn) nextBtn.disabled = true;
 
-  showLoading(true, '⏳ 載入排課月曆中...', '正在同步整月課表');
   state.pendingChanges = {};
   state.pendingWeeklyOverrides = {};
   state.rescheduleFrom = null;
   document.getElementById('rescheduleBanner').style.display = 'none';
 
+  // Stale-While-Revalidate：若目標月份已有前端快取，瞬間渲染並於背景靜默確認更新
+  if (monthStr && !autoJump && !skipCache && state.monthCache[monthStr]) {
+    applyMonthData(state.monthCache[monthStr], false);
+    showLoading(false);
+    silentRefreshMonth(monthStr);
+    scheduleNextMonthPrefetch(monthStr);
+    return;
+  }
+
+  if (prevBtn) prevBtn.disabled = true;
+  if (nextBtn) nextBtn.disabled = true;
+  showLoading(true, '⏳ 載入排課月曆中...', '正在同步整月課表');
+
   try {
-    const data = await callGasApi('getMonthData', {
+    const data = await callGasApi('apiGetMonthData', {
       displayName: state.displayName,
       monthStr: monthStr || '',
       autoJump: autoJump === true
@@ -272,8 +431,12 @@ async function loadMonth(monthStr, autoJump) {
       return;
     }
 
+    if (data.monthStr) {
+      state.monthCache[data.monthStr] = data;
+    }
     applyMonthData(data, true);
     showLoading(false);
+    scheduleNextMonthPrefetch(data.monthStr);
   } catch (err) {
     if (err && err.message === 'AUTH_REDIRECT') return;
     if (err && err.errorCode === 'NO_GROUP') {
@@ -351,11 +514,17 @@ async function selectGroup(targetGroupId, triggerBtn) {
     try {
       localStorage.setItem(LAST_GROUP_STORAGE_KEY, targetGroupId);
     } catch (e) {}
+    if (state.prefetchTimer) {
+      clearTimeout(state.prefetchTimer);
+      state.prefetchTimer = null;
+    }
+    state.monthCache = {};
+    state.syncingSlots.clear();
     state.previewAsTrainer = false;
     state.currentTab = '';
     hideUndoBar();
     closeModalById('groupSelectModalBg');
-    await loadMonth('', true);
+    await loadMonth('', true, { skipCache: true });
   } finally {
     if (triggerBtn) triggerBtn.disabled = false;
     state.inFlight = false;
@@ -575,14 +744,19 @@ function renderOverviewList() {
     `;
 
     daySlots.forEach(s => {
+      const slotKey = `${dStr}_${s.hour}`;
+      const isSyncing = state.syncingSlots.has(slotKey);
+      const syncCls = isSyncing ? ' is-syncing' : '';
+
       if (s.status === 'BOOKED') {
         const isMine = s.trainerId === state.userId;
         const isReschedSrc = state.rescheduleFrom && state.rescheduleFrom.date === dStr && state.rescheduleFrom.hour === s.hour;
         const tag = escapeHtml(s.trainerTag || s.trainerName);
+        const rightText = isSyncing ? '同步中...' : (isMine ? '管理 ▸' : '已預約');
         html += `
-          <div class="ov-slot booked ${isMine ? 'mine' : ''} ${isReschedSrc ? 'resched-src' : ''}" onclick="onOverviewSlotClick('${dStr}', ${s.hour})">
+          <div class="ov-slot booked ${isMine ? 'mine' : ''} ${isReschedSrc ? 'resched-src' : ''}${syncCls}" data-slot-key="${slotKey}" ${isSyncing ? '' : `onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)"`}>
             <span>${padHour(s.hour)}｜${tag}${isReschedSrc ? '（改期原時段）' : ''}</span>
-            <span style="font-size:11px;">${isMine ? '管理 ▸' : '已預約'}</span>
+            <span style="font-size:11px;">${rightText}</span>
           </div>
         `;
       } else {
@@ -591,17 +765,17 @@ function renderOverviewList() {
         const isSameWeekAsResched = state.rescheduleFrom && (getSundayStr(state.rescheduleFrom.date) === weekStart);
         const effWeekFull = isSameWeekAsResched ? ((wBooked - 1) >= wMax) : (wBooked >= wMax);
 
-        if (!isStudent && (effWeekFull || effDayFull)) {
+        if (!isStudent && !isSyncing && (effWeekFull || effDayFull)) {
           html += `
-            <div class="ov-slot open-locked">
+            <div class="ov-slot open-locked" data-slot-key="${slotKey}">
               <span>${padHour(s.hour)}｜已達${effWeekFull ? '週' : '日'}上限</span>
               <span style="font-size:11px;">鎖定</span>
             </div>
           `;
         } else {
-          const actionText = isStudent ? '編輯 ▸' : (state.rescheduleFrom ? '點此改期 ▸' : '點一下認領 ▸');
+          const actionText = isSyncing ? '同步中...' : (isStudent ? '編輯 ▸' : (state.rescheduleFrom ? '點此改期 ▸' : '點一下認領 ▸'));
           html += `
-            <div class="ov-slot open" onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)">
+            <div class="ov-slot open${syncCls}" data-slot-key="${slotKey}" ${isSyncing ? '' : `onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)"`}>
               <span>${padHour(s.hour)}｜🟢 待認領</span>
               <span style="font-size:12px; font-weight:700;">${actionText}</span>
             </div>
@@ -665,6 +839,8 @@ function renderDayModalContent(dateStr) {
   const listEl = document.getElementById('daySlotList');
   let html = '';
   for (let h = state.monthData.config.startHour; h <= state.monthData.config.endHour; h++) {
+    const slotKey = `${dateStr}_${h}`;
+    const isSyncing = state.syncingSlots.has(slotKey);
     const s = getEffectiveSlot(dateStr, h);
     let cls = 'slot-btn';
     let label = `${padHour(h)}｜${isStudent ? '禁排' : '未開放'}`;
@@ -680,10 +856,10 @@ function renderDayModalContent(dateStr) {
         const isSameWeekAsResched = state.rescheduleFrom && (getSundayStr(state.rescheduleFrom.date) === weekStart);
         const effWeekFull = isSameWeekAsResched ? ((wBooked - 1) >= wMax) : (wBooked >= wMax);
 
-        if (effWeekFull) {
+        if (!isSyncing && effWeekFull) {
           cls += ' open-locked';
           label = `${padHour(h)}｜達週上限`;
-        } else if (effDayFull) {
+        } else if (!isSyncing && effDayFull) {
           cls += ' open-locked';
           label = `${padHour(h)}｜達日上限`;
         } else {
@@ -696,7 +872,12 @@ function renderDayModalContent(dateStr) {
       }
     }
 
-    html += `<div class="${cls}" onclick="onModalSlotClick('${dateStr}', ${h}, this)">${label}</div>`;
+    if (isSyncing) {
+      cls += ' is-syncing';
+      label = `${padHour(h)}｜⏳ 同步中`;
+    }
+
+    html += `<div class="${cls}" data-slot-key="${slotKey}" ${isSyncing ? '' : `onclick="onModalSlotClick('${dateStr}', ${h}, this)"`}>${label}</div>`;
   }
   listEl.innerHTML = html;
 }
@@ -729,6 +910,8 @@ function onModalSlotClick(dateStr, hour, triggerEl) {
 
 function handleCoachSlotAction(dateStr, hour, triggerEl) {
   if (state.inFlight) return;
+  const key = `${dateStr}_${hour}`;
+  if (state.syncingSlots.has(key)) return;
   const s = getEffectiveSlot(dateStr, hour);
   const weekStart = getSundayStr(dateStr);
   const wMax = getEffectiveWeeklyMax(weekStart);
@@ -801,117 +984,184 @@ function cancelRescheduleMode() {
 async function handleTimeoutRecovery(fallbackMsg) {
   showLoading(true, '⏳ 網路較慢，正在確認同步結果...', '');
   try {
-    const res = await callGasApi('getMonthData', {
+    invalidateFrontendMonthCache([state.currentMonthStr], false);
+    const res = await callGasApi('apiGetMonthData', {
       displayName: state.displayName,
       monthStr: state.currentMonthStr,
       autoJump: false
     }, false);
     if (res && !res.needSelectGroup) {
+      if (res.monthStr) state.monthCache[res.monthStr] = res;
       applyMonthData(res, false);
     }
     showLoading(false);
-    alert('ℹ️ 已自動重新同步最新課表狀態，請確認畫面結果。');
+    showToast('ℹ️ 已自動重新同步最新課表狀態，請確認畫面結果。', 'info');
   } catch (e) {
     showLoading(false);
-    alert(fallbackMsg || '網路連線不穩，請重新整理畫面確認。');
+    showToast(fallbackMsg || '網路連線不穩，請重新整理畫面確認。', 'error');
   }
 }
 
 // ==========================================
-// 非同步寫入操作（皆含防連點鎖定與 finally 復原）
+// 樂觀更新與非同步寫入操作（單格層級快照回滾 ＋ 細粒度同步鎖定）
 // ==========================================
 async function execBook(dateStr, hour, triggerEl) {
-  if (state.inFlight) return;
-  state.inFlight = true;
-  if (triggerEl) {
-    triggerEl.disabled = true;
-    triggerEl.style.pointerEvents = 'none';
-    triggerEl.style.opacity = '0.55';
-  }
-  showLoading(true, '⏳ 正在鎖定時段...', '');
+  if (!state.monthData || !state.monthData.slots) return;
+  const key = `${dateStr}_${hour}`;
+  if (state.syncingSlots.has(key)) return;
+
+  const targetMonth = state.currentMonthStr;
+  // 僅針對該單一時段保存操作前快照，避免連點多格時互相覆蓋
+  const prevSlotSnapshot = state.monthData.slots[key] ? Object.assign({}, state.monthData.slots[key]) : null;
+  const currentUser = getCurrentUser();
+  const myTag = (currentUser && (currentUser.avatarEmoji || currentUser.displayName)) || state.displayName;
+
+  // 1. 立即更新記憶體狀態與畫面（無全螢幕 Loading 遮罩）
+  state.monthData.slots[key] = Object.assign({}, prevSlotSnapshot || { date: dateStr, hour: Number(hour) }, {
+    date: dateStr,
+    hour: Number(hour),
+    status: 'BOOKED',
+    trainerId: state.userId,
+    trainerName: state.displayName,
+    trainerTag: myTag
+  });
+  state.syncingSlots.add(key);
+  state.activeWrites++;
+  updateSyncBar();
+  renderCalendar();
+
+  // 2. 背景非同步呼叫後端
   try {
-    const res = await callGasApi('bookSlot', {
+    const res = await callGasApi('apiBookSlot', {
       displayName: state.displayName,
-      monthStr: state.currentMonthStr,
+      monthStr: targetMonth,
       dateStr,
       hour
     }, true);
+
     if (res && !res.needSelectGroup) {
-      applyMonthData(res, false);
-      if (res.undoId) showUndoBar(res.undoId, res.undoLabel);
+      applyUpdatedSlots(res.updatedSlots, res.affectedMonths || [dateStr.slice(0, 7)]);
+      const undoTok = res.undoToken || res.undoId;
+      if (undoTok) {
+        showUndoBar(undoTok, res.undoLabel || `已認領 ${dateStr.slice(5)} ${padHour(hour)}`);
+      }
+      if (res.requireRefresh) {
+        silentRefreshMonth(targetMonth);
+      }
     }
-    showLoading(false);
   } catch (err) {
     if (err && err.message === 'AUTH_REDIRECT') return;
-    if (err && err.message === 'TIMEOUT') {
-      await handleTimeoutRecovery();
-    } else {
-      showLoading(false);
-      alert((err && err.message) ? err.message : String(err));
-      loadMonth(state.currentMonthStr, false);
-    }
+    // 失敗或搶課衝突：僅回滾此單一時段，不影響其他已成功或同步中的時段
+    rollbackSingleSlot(targetMonth, key, prevSlotSnapshot);
+    invalidateFrontendMonthCache([targetMonth, dateStr.slice(0, 7)], false);
+    const errMsg = (err && err.errorCode === 'SLOT_CONFLICT')
+      ? (err.message || '此時段剛剛已被預約，已為您更新最新課表')
+      : (err && err.message === 'TIMEOUT')
+        ? '網路連線逾時，已於背景重新同步最新課表'
+        : ((err && err.message) ? err.message : '預約失敗，已還原此時段');
+    showToast('❌ ' + errMsg, 'error', 4200);
+    silentRefreshMonth(targetMonth);
   } finally {
-    if (triggerEl) {
-      triggerEl.disabled = false;
-      triggerEl.style.pointerEvents = '';
-      triggerEl.style.opacity = '';
-    }
-    state.inFlight = false;
+    state.syncingSlots.delete(key);
+    state.activeWrites = Math.max(0, state.activeWrites - 1);
+    updateSyncBar();
+    renderCalendar();
   }
 }
 
 async function execCancelOrReschedule(oldDate, oldHour, newDate, newHour, triggerBtn) {
-  if (state.inFlight) return;
-  state.inFlight = true;
-  const isButton = triggerBtn && triggerBtn.tagName === 'BUTTON';
-  const origText = isButton ? triggerBtn.textContent : '';
-  if (triggerBtn) {
-    triggerBtn.disabled = true;
-    triggerBtn.style.pointerEvents = 'none';
-    if (isButton) triggerBtn.textContent = '⏳ 處理中...';
-    else triggerBtn.style.opacity = '0.55';
-  }
+  if (!state.monthData || !state.monthData.slots) return;
+  const oldKey = `${oldDate}_${oldHour}`;
+  const newKey = newDate ? `${newDate}_${newHour}` : '';
+  if (state.syncingSlots.has(oldKey) || (newKey && state.syncingSlots.has(newKey))) return;
+
   closeModalById('coachModalBg');
-  showLoading(true, '⏳ 正在更新課表...', '');
+  state.rescheduleFrom = null;
+  document.getElementById('rescheduleBanner').style.display = 'none';
+
+  const targetMonth = state.currentMonthStr;
+  // 單格層級快照（改期時保存舊格與新格兩份快照）
+  const prevOldSlot = state.monthData.slots[oldKey] ? Object.assign({}, state.monthData.slots[oldKey]) : null;
+  const prevNewSlot = (newKey && state.monthData.slots[newKey]) ? Object.assign({}, state.monthData.slots[newKey]) : null;
+  const currentUser = getCurrentUser();
+  const fallbackTag = (currentUser && (currentUser.avatarEmoji || currentUser.displayName)) || state.displayName;
+
+  // 1. 立即更新記憶體狀態與畫面
+  if (state.monthData.slots[oldKey]) {
+    state.monthData.slots[oldKey] = Object.assign({}, prevOldSlot, {
+      status: 'OPEN',
+      trainerId: '',
+      trainerName: '',
+      trainerTag: ''
+    });
+  }
+  if (newKey) {
+    state.monthData.slots[newKey] = Object.assign({}, prevNewSlot || { date: newDate, hour: Number(newHour) }, {
+      date: newDate,
+      hour: Number(newHour),
+      status: 'BOOKED',
+      trainerId: (prevOldSlot && prevOldSlot.trainerId) || state.userId,
+      trainerName: (prevOldSlot && prevOldSlot.trainerName) || state.displayName,
+      trainerTag: (prevOldSlot && prevOldSlot.trainerTag) || fallbackTag
+    });
+  }
+
+  state.syncingSlots.add(oldKey);
+  if (newKey) state.syncingSlots.add(newKey);
+  state.activeWrites++;
+  updateSyncBar();
+  renderCalendar();
+
+  // 2. 背景非同步呼叫後端
   try {
-    const res = await callGasApi('cancelOrReschedule', {
+    const res = await callGasApi('apiCancelOrRescheduleSlot', {
       displayName: state.displayName,
-      monthStr: state.currentMonthStr,
+      monthStr: targetMonth,
       oldDate,
       oldHour,
       newDate,
       newHour
     }, true);
-    state.rescheduleFrom = null;
-    document.getElementById('rescheduleBanner').style.display = 'none';
+
     if (res && !res.needSelectGroup) {
-      applyMonthData(res, false);
-      if (res.undoId) showUndoBar(res.undoId, res.undoLabel);
+      const affected = res.affectedMonths || [oldDate.slice(0, 7), ...(newDate ? [newDate.slice(0, 7)] : [])];
+      applyUpdatedSlots(res.updatedSlots, affected);
+      const undoTok = res.undoToken || res.undoId;
+      if (undoTok) {
+        showUndoBar(undoTok, res.undoLabel || (newDate ? '已完成改期' : '已取消預約'));
+      }
+      const isCrossMonth = !!(newDate && oldDate.slice(0, 7) !== newDate.slice(0, 7));
+      if (res.requireRefresh || isCrossMonth) {
+        silentRefreshMonth(targetMonth);
+      }
     }
-    showLoading(false);
   } catch (err) {
     if (err && err.message === 'AUTH_REDIRECT') return;
-    if (err && err.message === 'TIMEOUT') {
-      await handleTimeoutRecovery();
-    } else {
-      showLoading(false);
-      alert((err && err.message) ? err.message : String(err));
-      loadMonth(state.currentMonthStr, false);
-    }
+    // 僅回滾本次受影響的單格快照
+    rollbackSingleSlot(targetMonth, oldKey, prevOldSlot);
+    if (newKey) rollbackSingleSlot(targetMonth, newKey, prevNewSlot);
+    invalidateFrontendMonthCache([targetMonth, oldDate.slice(0, 7), ...(newDate ? [newDate.slice(0, 7)] : [])], false);
+    const errMsg = (err && err.errorCode === 'SLOT_CONFLICT')
+      ? (err.message || '時段狀態已變更，已為您更新最新課表')
+      : (err && err.message === 'TIMEOUT')
+        ? '網路連線逾時，已於背景重新同步最新課表'
+        : ((err && err.message) ? err.message : '操作失敗，已還原狀態');
+    showToast('❌ ' + errMsg, 'error', 4200);
+    silentRefreshMonth(targetMonth);
   } finally {
-    if (triggerBtn) {
-      triggerBtn.disabled = false;
-      triggerBtn.style.pointerEvents = '';
-      if (isButton) triggerBtn.textContent = origText;
-      else triggerBtn.style.opacity = '';
-    }
-    state.inFlight = false;
+    state.syncingSlots.delete(oldKey);
+    if (newKey) state.syncingSlots.delete(newKey);
+    state.activeWrites = Math.max(0, state.activeWrites - 1);
+    updateSyncBar();
+    renderCalendar();
   }
 }
 
 async function execUndo() {
   if (state.inFlight || !state.lastUndoId) return;
   state.inFlight = true;
+  state.activeWrites++;
+  updateSyncBar();
   const btn = document.getElementById('btnUndo');
   const origText = btn ? btn.textContent : '';
   if (btn) {
@@ -922,27 +1172,36 @@ async function execUndo() {
   hideUndoBar();
   showLoading(true, '⏳ 正在復原剛才的操作...', '');
   try {
-    const res = await callGasApi('undoScheduleAction', {
+    const res = await callGasApi('apiUndoScheduleAction', {
       undoId: targetUndo,
       monthStr: state.currentMonthStr
     }, true);
     if (res && !res.needSelectGroup) {
-      applyMonthData(res, false);
-      showLoading(false);
-      alert(res.toastMessage || '↩️ 已復原操作');
+      invalidateFrontendMonthCache(res.affectedMonths, !res.affectedMonths);
+      if (res.slots) {
+        applyMonthData(res, false);
+        showLoading(false);
+      } else {
+        showLoading(false);
+        await silentRefreshMonth(state.currentMonthStr);
+      }
+      showToast(res.toastMessage || '↩️ 已復原操作', 'success');
     } else {
       showLoading(false);
     }
   } catch (err) {
     if (err && err.message === 'AUTH_REDIRECT') return;
     showLoading(false);
-    alert('❌ ' + ((err && err.message) ? err.message : String(err)));
-    loadMonth(state.currentMonthStr, false);
+    showToast('❌ ' + ((err && err.message) ? err.message : String(err)), 'error', 4200);
+    invalidateFrontendMonthCache([state.currentMonthStr], false);
+    silentRefreshMonth(state.currentMonthStr);
   } finally {
     if (btn) {
       btn.disabled = false;
       btn.textContent = origText;
     }
+    state.activeWrites = Math.max(0, state.activeWrites - 1);
+    updateSyncBar();
     state.inFlight = false;
   }
 }
@@ -960,6 +1219,8 @@ function pickPresetEmoji(em) {
 async function submitMyEmoji() {
   if (state.inFlight) return;
   state.inFlight = true;
+  state.activeWrites++;
+  updateSyncBar();
   const btn = document.getElementById('btnSaveMyEmoji');
   const origText = btn ? btn.textContent : '';
   if (btn) {
@@ -970,28 +1231,31 @@ async function submitMyEmoji() {
   closeModalById('myEmojiModalBg');
   showLoading(true, '⏳ 正在儲存代表符號...', '');
   try {
-    const res = await callGasApi('saveMyEmoji', {
+    const res = await callGasApi('apiSaveMyEmoji', {
       displayName: state.displayName,
       emoji: em,
       currentMonthStr: state.currentMonthStr
     }, true);
     if (res && !res.needSelectGroup) {
+      invalidateFrontendMonthCache(null, true);
       applyMonthData(res, false);
       showLoading(false);
       const u = getCurrentUser();
-      alert(`✅ 已設定你的代表符號為「${em || (u ? u.displayName : '')}」！`);
+      showToast(`✅ 已設定你的代表符號為「${em || (u ? u.displayName : '')}」！`, 'success');
     } else {
       showLoading(false);
     }
   } catch (err) {
     if (err && err.message === 'AUTH_REDIRECT') return;
     showLoading(false);
-    alert('❌ ' + ((err && err.message) ? err.message : String(err)));
+    showToast('❌ ' + ((err && err.message) ? err.message : String(err)), 'error', 4200);
   } finally {
     if (btn) {
       btn.disabled = false;
       btn.textContent = origText;
     }
+    state.activeWrites = Math.max(0, state.activeWrites - 1);
+    updateSyncBar();
     state.inFlight = false;
   }
 }
@@ -1001,6 +1265,8 @@ async function saveStudentMonth(notifyGroup) {
   if (!u || u.role !== 'student') return;
   if (state.inFlight) return;
   state.inFlight = true;
+  state.activeWrites++;
+  updateSyncBar();
   const b1 = document.getElementById('btnSaveOnly');
   const b2 = document.getElementById('btnSaveNotify');
   const t1 = b1.textContent;
@@ -1010,9 +1276,10 @@ async function saveStudentMonth(notifyGroup) {
   if (notifyGroup) b2.textContent = '⏳ 儲存並通知中...';
   else b1.textContent = '⏳ 儲存中...';
 
+  const dailyMaxChanged = !!(state.monthData && state.monthData.config && state.draftDailyMax !== state.monthData.config.dailyMax);
   showLoading(true, notifyGroup ? '⏳ 儲存並發送通知...' : '⏳ 儲存設定中...', '');
   try {
-    const res = await callGasApi('saveStudentMonthChanges', {
+    const res = await callGasApi('apiSaveStudentMonthChanges', {
       monthStr: state.currentMonthStr,
       weeklyOverrides: state.pendingWeeklyOverrides,
       dailyMax: state.draftDailyMax,
@@ -1022,10 +1289,18 @@ async function saveStudentMonth(notifyGroup) {
     if (res && !res.needSelectGroup) {
       state.pendingChanges = {};
       state.pendingWeeklyOverrides = {};
-      applyMonthData(res, false);
-      showLoading(false);
-      if (res.undoId) showUndoBar(res.undoId, res.undoLabel);
-      else if (notifyGroup) alert('✅ 已儲存整月設定並通知教練！');
+      invalidateFrontendMonthCache(res.affectedMonths, dailyMaxChanged || !res.affectedMonths);
+      if (res.slots) {
+        applyMonthData(res, false);
+        showLoading(false);
+      } else {
+        showLoading(false);
+        await silentRefreshMonth(state.currentMonthStr);
+      }
+      const undoTok = res.undoToken || res.undoId;
+      if (undoTok) showUndoBar(undoTok, res.undoLabel);
+      else if (notifyGroup) showToast('✅ 已儲存整月設定並通知教練！', 'success');
+      else showToast('✅ 已儲存本月變更！', 'success');
     } else {
       showLoading(false);
     }
@@ -1037,13 +1312,15 @@ async function saveStudentMonth(notifyGroup) {
       await handleTimeoutRecovery();
     } else {
       showLoading(false);
-      alert((err && err.message) ? err.message : String(err));
+      showToast('❌ ' + ((err && err.message) ? err.message : String(err)), 'error', 4200);
     }
   } finally {
     b1.disabled = false;
     b2.disabled = false;
     b1.textContent = t1;
     b2.textContent = t2;
+    state.activeWrites = Math.max(0, state.activeWrites - 1);
+    updateSyncBar();
     state.inFlight = false;
   }
 }
@@ -1093,6 +1370,8 @@ async function submitSettings() {
   if (!u || u.role !== 'student') return;
   if (state.inFlight) return;
   state.inFlight = true;
+  state.activeWrites++;
+  updateSyncBar();
   const btn = document.getElementById('btnSubmitSettings');
   const origText = btn ? btn.textContent : '';
   if (btn) {
@@ -1113,7 +1392,7 @@ async function submitSettings() {
   closeModalById('settingsModalBg');
   showLoading(true, '⏳ 套用設定中...', '');
   try {
-    const res = await callGasApi('saveScheduleSettings', {
+    const res = await callGasApi('apiSaveScheduleSettings', {
       startHour: sH,
       endHour: eH,
       defaultWeeklyMax: wMax,
@@ -1122,25 +1401,59 @@ async function submitSettings() {
       currentMonthStr: state.currentMonthStr
     }, true);
     if (res && !res.needSelectGroup) {
+      invalidateFrontendMonthCache(null, true);
       applyMonthData(res, false);
+      showToast('✅ 排課設定已更新！', 'success');
     }
     showLoading(false);
   } catch (err) {
     if (err && err.message === 'AUTH_REDIRECT') return;
     showLoading(false);
-    alert((err && err.message) ? err.message : String(err));
+    showToast('❌ ' + ((err && err.message) ? err.message : String(err)), 'error', 4200);
   } finally {
     if (btn) {
       btn.disabled = false;
       btn.textContent = origText;
     }
+    state.activeWrites = Math.max(0, state.activeWrites - 1);
+    updateSyncBar();
     state.inFlight = false;
   }
 }
 
-function openExportModal() {
-  switchExportMode(state.exportMode || 'withOpen');
+async function openExportModal() {
+  const mode = state.exportMode || 'withOpen';
+  const ta = document.getElementById('exportTextarea');
+  const copyBtn = document.getElementById('btnCopyExport');
+
+  state.exportLoading = true;
+  state.exportData = { withOpen: '', bookedOnly: '' };
+  switchExportMode(mode);
+  if (ta) ta.value = '⏳ 正在產生最新課表文字...';
+  if (copyBtn) copyBtn.disabled = true;
   document.getElementById('exportModalBg').style.display = 'flex';
+
+  const requestedMonth = state.currentMonthStr;
+  try {
+    const res = await callGasApi('apiGetExportText', {
+      yearMonth: requestedMonth,
+      monthStr: requestedMonth
+    }, false);
+    if (!res || res.needSelectGroup) {
+      state.exportLoading = false;
+      return;
+    }
+    state.exportData.withOpen = res.exportTextWithOpen || res.exportText || '';
+    state.exportData.bookedOnly = res.exportTextBookedOnly || res.exportText || '';
+    state.exportLoading = false;
+    if (copyBtn) copyBtn.disabled = false;
+    switchExportMode(state.exportMode || 'withOpen');
+  } catch (err) {
+    if (err && err.message === 'AUTH_REDIRECT') return;
+    state.exportLoading = false;
+    if (ta) ta.value = '❌ 產生課表文字失敗：' + ((err && err.message) ? err.message : String(err));
+    if (copyBtn) copyBtn.disabled = true;
+  }
 }
 
 function switchExportMode(mode) {
@@ -1152,23 +1465,24 @@ function switchExportMode(mode) {
   const ta = document.getElementById('exportTextarea');
   if (mode === 'withOpen') {
     hint.textContent = '包含尚未認領的「🟢」空檔，方便教練複製修改後貼回匯入：';
-    ta.value = state.monthData.exportTextWithOpen || '';
+    if (!state.exportLoading) ta.value = state.exportData.withOpen || '';
   } else {
     hint.textContent = '隱藏所有未排課的「🟢」空檔，僅列出已排定課程（版面乾淨）：';
-    ta.value = state.monthData.exportTextBookedOnly || '';
+    if (!state.exportLoading) ta.value = state.exportData.bookedOnly || '';
   }
 }
 
 async function copyExportText() {
+  if (state.exportLoading) return;
   const ta = document.getElementById('exportTextarea');
   ta.select();
   ta.setSelectionRange(0, 99999);
   try {
     await navigator.clipboard.writeText(ta.value);
-    alert('✅ 已複製課表文字！');
+    showToast('✅ 已複製課表文字！', 'success');
   } catch (e) {
     document.execCommand('copy');
-    alert('✅ 已複製課表文字！');
+    showToast('✅ 已複製課表文字！', 'success');
   }
 }
 
@@ -1187,6 +1501,10 @@ async function runImportText(dryRun) {
   if (!u || u.role !== 'student') return;
   if (state.inFlight) return;
   state.inFlight = true;
+  if (!dryRun) {
+    state.activeWrites++;
+    updateSyncBar();
+  }
   const bDry = document.getElementById('btnImportDryRun');
   const bCommit = document.getElementById('btnImportCommit');
   const tDry = bDry.textContent;
@@ -1206,7 +1524,7 @@ async function runImportText(dryRun) {
 
   showLoading(true, dryRun ? '⏳ 正在檢查衝突...' : '⏳ 正在匯入課表...', '');
   try {
-    const res = await callGasApi('importScheduleText', {
+    const res = await callGasApi('apiImportScheduleText', {
       monthStr: state.currentMonthStr,
       rawText,
       dryRun
@@ -1230,10 +1548,14 @@ async function runImportText(dryRun) {
     okBox.style.display = 'block';
 
     if (!dryRun && res.monthData) {
+      invalidateFrontendMonthCache(res.affectedMonths, !res.affectedMonths);
       applyMonthData(res.monthData, false);
       closeModalById('importModalBg');
-      if (res.monthData.undoId) {
-        showUndoBar(res.monthData.undoId, res.monthData.undoLabel);
+      const undoTok = res.monthData.undoToken || res.monthData.undoId;
+      if (undoTok) {
+        showUndoBar(undoTok, res.monthData.undoLabel);
+      } else {
+        showToast('✅ 課表已成功匯入並同步更新！', 'success');
       }
     }
   } catch (err) {
@@ -1246,6 +1568,10 @@ async function runImportText(dryRun) {
     bCommit.disabled = false;
     bDry.textContent = tDry;
     bCommit.textContent = tCommit;
+    if (!dryRun) {
+      state.activeWrites = Math.max(0, state.activeWrites - 1);
+      updateSyncBar();
+    }
     state.inFlight = false;
   }
 }

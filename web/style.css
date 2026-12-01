@@ -833,3 +833,92 @@ textarea.io-box {
   color: #334155;
   font-weight: 600;
 }
+
+/* 頂部極簡非阻塞同步狀態列 */
+.sync-status-bar {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: #0369A1;
+  color: #F8FAFC;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 5px 12px;
+  letter-spacing: 0.3px;
+}
+
+.sync-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #7DD3FC;
+  animation: syncPulse 1s ease-in-out infinite;
+}
+
+@keyframes syncPulse {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+
+/* 時段層級細粒度同步鎖定微互動 */
+.ov-slot.is-syncing,
+.slot-btn.is-syncing {
+  opacity: 0.72;
+  pointer-events: none;
+  cursor: wait;
+  position: relative;
+  animation: slotSyncPulse 1.1s ease-in-out infinite;
+}
+
+@keyframes slotSyncPulse {
+  0%, 100% {
+    opacity: 0.62;
+  }
+  50% {
+    opacity: 0.88;
+  }
+}
+
+/* 非阻塞浮動 Toast 錯誤與回滾提示 */
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(74px + env(safe-area-inset-bottom));
+  transform: translateX(-50%) translateY(16px);
+  max-width: min(92vw, 420px);
+  background: #0F172A;
+  color: #F8FAFC;
+  padding: 10px 16px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.28);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+  z-index: 95;
+  text-align: center;
+}
+
+.toast.show {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}
+
+.toast.error {
+  background: #B91C1C;
+  color: #FFFFFF;
+}
+
+.toast.success {
+  background: #0F766E;
+  color: #FFFFFF;
+}

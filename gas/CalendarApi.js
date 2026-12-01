@@ -23,45 +23,27 @@ function requireActiveGroupMember(groupId, userId) {
   return user;
 }
 
-function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump) {
-  const grp = resolveCalendarApiGroup(userId, groupId);
-  if (!grp.ok || grp.needSelectGroup) return grp;
-  groupId = grp.groupId;
+function getAffectedMonthsForDate(dateStr) {
+  if (!dateStr || String(dateStr).length < 10) return [];
+  const cleanDate = formatDateCell(dateStr);
+  const months = new Set([cleanDate.slice(0, 7)]);
+  const sun = getSundayStr(parseYmd(cleanDate));
+  const sat = addDaysStr(sun, 6);
+  months.add(sun.slice(0, 7));
+  months.add(sat.slice(0, 7));
+  return Array.from(months);
+}
 
-  const user = requireActiveGroupMember(groupId, userId);
+function buildSharedMonthPayload(groupId, targetMonth, preloadedSchedulesData) {
   const hasStudent = !!getGroupStudent(groupId);
   const config = getScheduleConfig(groupId);
-  const todayStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd');
-  let targetMonth = monthStr || todayStr.slice(0, 7);
-
   const groupUsers = getActiveGroupUsers(groupId);
   const userTagMap = {};
   groupUsers.forEach(u => {
     userTagMap[u.userId] = u.avatarEmoji || u.displayName;
   });
 
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
-  const data = sheet.getDataRange().getValues();
-
-  // 教練首次進入未指定月份時，若本月今日起已無待認領空檔且下月有空檔，智慧跳轉至下月
-  if (autoJump && !monthStr && user.role === 'trainer') {
-    const curMonthPrefix = targetMonth;
-    const dObj = new Date(Number(targetMonth.slice(0, 4)), Number(targetMonth.slice(5, 7)), 1, 12, 0, 0);
-    const nextMonthPrefix = `${dObj.getFullYear()}-${String(dObj.getMonth() + 1).padStart(2, '0')}`;
-    let hasCurOpen = false;
-    let hasNextOpen = false;
-
-    for (let i = 1; i < data.length; i++) {
-      const r = data[i];
-      if (r[1] !== groupId || r[4] !== 'OPEN') continue;
-      const dStr = formatDateCell(r[2]);
-      if (dStr.startsWith(curMonthPrefix) && dStr >= todayStr) hasCurOpen = true;
-      if (dStr.startsWith(nextMonthPrefix)) hasNextOpen = true;
-    }
-    if (!hasCurOpen && hasNextOpen) {
-      targetMonth = nextMonthPrefix;
-    }
-  }
+  const data = preloadedSchedulesData || SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES).getDataRange().getValues();
 
   const monthDates = getMonthDateList(targetMonth);
   const firstSunday = getSundayStr(parseYmd(monthDates[0]));
@@ -101,7 +83,8 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump) {
         status: st,
         trainerId: tId,
         trainerName: tName,
-        trainerTag: tTag
+        trainerTag: tTag,
+        deductedTxId: r[9] || ''
       };
     }
   }
@@ -115,8 +98,106 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump) {
     }
   }
 
-  const exportTextWithOpen = generateFormattedMonthTextFromRows(data, groupId, targetMonth, true, config, userTagMap);
-  const exportTextBookedOnly = generateFormattedMonthTextFromRows(data, groupId, targetMonth, false, config, userTagMap);
+  return {
+    hasStudent: hasStudent,
+    trainers: groupUsers.filter(u => u.role === 'trainer'),
+    config: config,
+    monthStr: targetMonth,
+    monthDates: monthDates,
+    weeklyLimits: weeklyLimits,
+    slots: slots,
+    dayNotes: dayNotes
+  };
+}
+
+function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump, includeExportText) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
+  const user = requireActiveGroupMember(groupId, userId);
+  const todayStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd');
+  let targetMonth = monthStr || todayStr.slice(0, 7);
+  let preloadedData = null;
+  let shared = null;
+  let cacheHit = false;
+
+  // 教練首次進入未指定月份時，若本月今日起已無待認領空檔且下月有空檔，智慧跳轉至下月
+  if (autoJump && !monthStr && user.role === 'trainer') {
+    const curMonthPrefix = targetMonth;
+    const nextMonthPrefix = shiftYearMonth(curMonthPrefix, 1);
+    const cachedCur = getCachedMonthPayload(groupId, curMonthPrefix);
+
+    if (cachedCur) {
+      const hasCurOpen = Object.keys(cachedCur.slots || {}).some(k => {
+        const s = cachedCur.slots[k];
+        return s && s.status === 'OPEN' && s.date && s.date.startsWith(curMonthPrefix) && s.date >= todayStr;
+      });
+      if (hasCurOpen) {
+        shared = cachedCur;
+        cacheHit = true;
+      } else {
+        const cachedNext = getCachedMonthPayload(groupId, nextMonthPrefix);
+        if (cachedNext) {
+          const hasNextOpen = Object.keys(cachedNext.slots || {}).some(k => {
+            const s = cachedNext.slots[k];
+            return s && s.status === 'OPEN' && s.date && s.date.startsWith(nextMonthPrefix);
+          });
+          if (hasNextOpen) {
+            targetMonth = nextMonthPrefix;
+            shared = cachedNext;
+            cacheHit = true;
+          } else {
+            shared = cachedCur;
+            cacheHit = true;
+          }
+        } else {
+          const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+          preloadedData = sheet.getDataRange().getValues();
+          let hasNextOpen = false;
+          for (let i = 1; i < preloadedData.length; i++) {
+            const r = preloadedData[i];
+            if (r[1] !== groupId || r[4] !== 'OPEN') continue;
+            if (formatDateCell(r[2]).startsWith(nextMonthPrefix)) {
+              hasNextOpen = true;
+              break;
+            }
+          }
+          if (hasNextOpen) {
+            targetMonth = nextMonthPrefix;
+          } else {
+            shared = cachedCur;
+            cacheHit = true;
+          }
+        }
+      }
+    } else {
+      const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+      preloadedData = sheet.getDataRange().getValues();
+      let hasCurOpen = false;
+      let hasNextOpen = false;
+      for (let i = 1; i < preloadedData.length; i++) {
+        const r = preloadedData[i];
+        if (r[1] !== groupId || r[4] !== 'OPEN') continue;
+        const dStr = formatDateCell(r[2]);
+        if (dStr.startsWith(curMonthPrefix) && dStr >= todayStr) hasCurOpen = true;
+        if (dStr.startsWith(nextMonthPrefix)) hasNextOpen = true;
+      }
+      if (!hasCurOpen && hasNextOpen) {
+        targetMonth = nextMonthPrefix;
+      }
+    }
+  }
+
+  if (!shared) {
+    shared = getCachedMonthPayload(groupId, targetMonth);
+    if (shared) {
+      cacheHit = true;
+    } else {
+      shared = buildSharedMonthPayload(groupId, targetMonth, preloadedData);
+      setCachedMonthPayload(groupId, targetMonth, shared);
+    }
+  }
 
   const currentUser = {
     userId: user.userId,
@@ -125,7 +206,7 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump) {
     avatarEmoji: user.avatarEmoji || ''
   };
 
-  return {
+  const result = {
     activeGroupId: groupId,
     groups: grp.groups,
     currentUser: currentUser,
@@ -135,16 +216,56 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump) {
       role: user.role,
       avatarEmoji: user.avatarEmoji || ''
     },
-    hasStudent,
-    trainers: groupUsers.filter(u => u.role === 'trainer'),
-    config,
+    hasStudent: shared.hasStudent,
+    trainers: shared.trainers,
+    config: shared.config,
+    monthStr: shared.monthStr,
+    monthDates: shared.monthDates,
+    weeklyLimits: shared.weeklyLimits,
+    slots: shared.slots,
+    dayNotes: shared.dayNotes,
+    _cacheHit: cacheHit
+  };
+
+  if (includeExportText === true) {
+    const groupUsers = getActiveGroupUsers(groupId);
+    const userTagMap = {};
+    groupUsers.forEach(u => {
+      userTagMap[u.userId] = u.avatarEmoji || u.displayName;
+    });
+    const exportRows = preloadedData || SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES).getDataRange().getValues();
+    result.exportTextWithOpen = generateFormattedMonthTextFromRows(exportRows, groupId, targetMonth, true, shared.config, userTagMap);
+    result.exportTextBookedOnly = generateFormattedMonthTextFromRows(exportRows, groupId, targetMonth, false, shared.config, userTagMap);
+  }
+
+  return result;
+}
+
+function apiGetExportText(groupId, userId, yearMonth) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
+  requireActiveGroupMember(groupId, userId);
+  const targetMonth = yearMonth || Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+  const config = getScheduleConfig(groupId);
+  const groupUsers = getActiveGroupUsers(groupId);
+  const tagMap = {};
+  groupUsers.forEach(u => {
+    tagMap[u.userId] = u.avatarEmoji || u.displayName;
+  });
+
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+  const data = sheet.getDataRange().getValues();
+  const exportTextWithOpen = generateFormattedMonthTextFromRows(data, groupId, targetMonth, true, config, tagMap);
+  const exportTextBookedOnly = generateFormattedMonthTextFromRows(data, groupId, targetMonth, false, config, tagMap);
+
+  return {
+    ok: true,
     monthStr: targetMonth,
-    monthDates,
-    weeklyLimits,
-    slots,
-    dayNotes,
-    exportTextWithOpen,
-    exportTextBookedOnly
+    exportText: exportTextWithOpen,
+    exportTextWithOpen: exportTextWithOpen,
+    exportTextBookedOnly: exportTextBookedOnly
   };
 }
 
@@ -206,40 +327,111 @@ function apiUndoScheduleAction(groupId, userId, undoId, monthStr, silentPush) {
       }
     });
 
+    const affectedMonthsSet = new Set();
+    const affectedDates = [];
     snap.entries.forEach(ent => {
-      const idx = rowIndexMap[ent.key];
-      if (idx !== undefined) {
-        data[idx][4] = ent.beforeStatus;
-        data[idx][5] = ent.beforeTrainerId || '';
-        data[idx][6] = ent.beforeTrainerName || '';
-        data[idx][7] = ent.beforeCourseName || '未定';
-        data[idx][8] = now;
-      } else if (ent.beforeStatus && ent.beforeStatus !== 'NONE') {
-        const newRow = [
-          generateSchedId(),
-          groupId,
-          "'" + ent.date,
-          Number(ent.hour),
-          ent.beforeStatus,
-          ent.beforeTrainerId || '',
-          ent.beforeTrainerName || '',
-          ent.beforeCourseName || '未定',
-          now,
-          ''
-        ];
-        data.push(newRow);
+      if (ent.date) {
+        affectedDates.push(ent.date);
+        getAffectedMonthsForDate(ent.date).forEach(m => affectedMonthsSet.add(m));
       }
     });
+    if (monthStr) affectedMonthsSet.add(monthStr);
 
-    sheet.getRange(1, 1, data.length, numCols).setValues(data);
+    if (snap.entries.length <= 2) {
+      const ctx = { sheet: sheet, data: data, lastCol: numCols };
+      snap.entries.forEach(ent => {
+        const idx = rowIndexMap[ent.key];
+        if (idx !== undefined) {
+          upsertScheduleRow(groupId, {
+            scheduleId: data[idx][0],
+            date: ent.date,
+            hour: Number(ent.hour),
+            status: ent.beforeStatus,
+            trainerId: ent.beforeTrainerId || '',
+            trainerName: ent.beforeTrainerName || '',
+            courseName: ent.beforeCourseName || '未定',
+            updatedAt: now,
+            deductedTxId: data[idx][9] || ''
+          }, ctx);
+        } else if (ent.beforeStatus && ent.beforeStatus !== 'NONE') {
+          upsertScheduleRow(groupId, {
+            scheduleId: generateSchedId(),
+            date: ent.date,
+            hour: Number(ent.hour),
+            status: ent.beforeStatus,
+            trainerId: ent.beforeTrainerId || '',
+            trainerName: ent.beforeTrainerName || '',
+            courseName: ent.beforeCourseName || '未定',
+            updatedAt: now,
+            deductedTxId: ''
+          }, ctx);
+        }
+      });
+    } else {
+      const entriesByMonth = {};
+      snap.entries.forEach(ent => {
+        const ym = String(ent.date || '').slice(0, 7);
+        if (!ym) return;
+        if (!entriesByMonth[ym]) entriesByMonth[ym] = [];
+        entriesByMonth[ym].push(ent);
+      });
+
+      Object.keys(entriesByMonth).forEach(ym => {
+        const monthRows = [];
+        const localMap = {};
+        for (let i = 1; i < data.length; i++) {
+          if (data[i][1] !== groupId) continue;
+          const dStr = formatDateCell(data[i][2]);
+          if (dStr.slice(0, 7) !== ym) continue;
+          const copyRow = data[i].slice();
+          localMap[`${dStr}_${Number(copyRow[3])}`] = monthRows.length;
+          monthRows.push(copyRow);
+        }
+
+        entriesByMonth[ym].forEach(ent => {
+          const localIdx = localMap[ent.key];
+          if (localIdx !== undefined) {
+            monthRows[localIdx][4] = ent.beforeStatus;
+            monthRows[localIdx][5] = ent.beforeTrainerId || '';
+            monthRows[localIdx][6] = ent.beforeTrainerName || '';
+            monthRows[localIdx][7] = ent.beforeCourseName || '未定';
+            monthRows[localIdx][8] = now;
+          } else if (ent.beforeStatus && ent.beforeStatus !== 'NONE') {
+            monthRows.push([
+              generateSchedId(),
+              groupId,
+              "'" + ent.date,
+              Number(ent.hour),
+              ent.beforeStatus,
+              ent.beforeTrainerId || '',
+              ent.beforeTrainerName || '',
+              ent.beforeCourseName || '未定',
+              now,
+              ''
+            ]);
+          }
+        });
+
+        replaceMonthScheduleRows(groupId, ym, monthRows);
+      });
+    }
+
     cache.remove('undo_' + undoId);
+    const affectedMonths = Array.from(affectedMonthsSet);
+    invalidateMonthCache(groupId, monthStr || affectedMonths[0], {
+      dates: affectedDates,
+      months: affectedMonths
+    });
 
     const tag = user.avatarEmoji || user.displayName;
     if (!silentPush) {
       pushCompactTextToGroup(groupId, `↩️ ${tag} 已復原操作（${snap.label}）`);
     }
 
-    const res = apiGetMonthData(groupId, userId, user.displayName, monthStr, false);
+    const res = apiGetMonthData(groupId, userId, user.displayName, monthStr || affectedMonths[0], false);
+    res.ok = true;
+    res.requireRefresh = true;
+    res.affectedMonths = affectedMonths;
     res.toastMessage = `↩️ 已復原：${snap.label}`;
     return res;
   } finally {
@@ -272,22 +464,20 @@ function apiSaveMyEmoji(groupId, userId, displayName, emoji, currentMonthStr) {
 
     const uSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
     const uData = uSheet.getDataRange().getValues();
-    const uNumCols = Math.max(7, uSheet.getLastColumn());
-    let updated = false;
     for (let i = 1; i < uData.length; i++) {
-      while (uData[i].length < uNumCols) uData[i].push('');
       if (uData[i][0] === groupId && uData[i][1] === userId) {
-        uData[i][6] = cleanEmoji;
-        updated = true;
+        uSheet.getRange(i + 1, 7).setValue(cleanEmoji);
         break;
       }
     }
-    if (updated) {
-      uSheet.getRange(1, 1, uData.length, uNumCols).setValues(uData);
-    }
     invalidateUserCache(groupId);
+    const targetYm = currentMonthStr || Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+    invalidateMonthCache(groupId, targetYm, { includeAdjacent: true });
 
-    return apiGetMonthData(groupId, userId, user.displayName, currentMonthStr, false);
+    const res = apiGetMonthData(groupId, userId, user.displayName, currentMonthStr, false);
+    res.ok = true;
+    res.affectedMonths = [shiftYearMonth(targetYm, -1), targetYm, shiftYearMonth(targetYm, 1)];
+    return res;
   } finally {
     lock.releaseLock();
   }
@@ -366,10 +556,12 @@ function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, 
     const cancelledBookings = [];
     const undoEntries = [];
     const now = new Date();
+    const changesByMonth = {};
 
     (changes || []).forEach(ch => {
       const key = `${ch.date}_${ch.hour}`;
       const idx = rowIndexMap[key];
+      const ym = String(ch.date || '').slice(0, 7);
 
       if (idx !== undefined) {
         const oldRow = data[idx];
@@ -396,11 +588,8 @@ function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, 
           expectedAfterTrainerId: ''
         });
 
-        data[idx][4] = ch.status;
-        data[idx][5] = '';
-        data[idx][6] = '';
-        data[idx][7] = '未定';
-        data[idx][8] = now;
+        if (!changesByMonth[ym]) changesByMonth[ym] = [];
+        changesByMonth[ym].push({ key: key, ch: ch, isExisting: true });
       } else if (ch.status === 'OPEN') {
         undoEntries.push({
           key,
@@ -414,24 +603,62 @@ function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, 
           expectedAfterTrainerId: ''
         });
 
-        data.push([
-          generateSchedId(),
-          groupId,
-          "'" + ch.date,
-          Number(ch.hour),
-          'OPEN',
-          '',
-          '',
-          '未定',
-          now,
-          ''
-        ]);
+        if (!changesByMonth[ym]) changesByMonth[ym] = [];
+        changesByMonth[ym].push({ key: key, ch: ch, isExisting: false });
       }
     });
 
-    if (undoEntries.length > 0) {
-      sheet.getRange(1, 1, data.length, numCols).setValues(data);
+    const modifiedMonths = Object.keys(changesByMonth);
+    modifiedMonths.forEach(ym => {
+      const monthRows = [];
+      const localMap = {};
+      for (let i = 1; i < data.length; i++) {
+        if (data[i][1] !== groupId) continue;
+        const dStr = formatDateCell(data[i][2]);
+        if (dStr.slice(0, 7) !== ym) continue;
+        const copyRow = data[i].slice();
+        localMap[`${dStr}_${Number(copyRow[3])}`] = monthRows.length;
+        monthRows.push(copyRow);
+      }
+
+      changesByMonth[ym].forEach(item => {
+        const localIdx = localMap[item.key];
+        if (localIdx !== undefined) {
+          monthRows[localIdx][4] = item.ch.status;
+          monthRows[localIdx][5] = '';
+          monthRows[localIdx][6] = '';
+          monthRows[localIdx][7] = '未定';
+          monthRows[localIdx][8] = now;
+        } else if (item.ch.status === 'OPEN') {
+          monthRows.push([
+            generateSchedId(),
+            groupId,
+            "'" + item.ch.date,
+            Number(item.ch.hour),
+            'OPEN',
+            '',
+            '',
+            '未定',
+            now,
+            ''
+          ]);
+        }
+      });
+
+      replaceMonthScheduleRows(groupId, ym, monthRows);
+    });
+
+    const targetYm = monthStr || Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+    const allMonthsToInvalidate = new Set([targetYm, ...modifiedMonths]);
+    if (weeklyOverrides && typeof weeklyOverrides === 'object') {
+      Object.keys(weeklyOverrides).forEach(wk => {
+        if (wk && wk.length >= 7) allMonthsToInvalidate.add(wk.slice(0, 7));
+      });
     }
+    invalidateMonthCache(groupId, targetYm, {
+      includeAdjacent: true,
+      months: Array.from(allMonthsToInvalidate)
+    });
 
     const undoId = saveUndoSnapshot(groupId, userId, `調整 ${undoEntries.length} 個時段`, undoEntries);
 
@@ -444,9 +671,19 @@ function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, 
       }
     }
 
+    const affectedMonths = Array.from(new Set([
+      shiftYearMonth(targetYm, -1),
+      targetYm,
+      shiftYearMonth(targetYm, 1),
+      ...modifiedMonths
+    ]));
     const res = apiGetMonthData(groupId, userId, user.displayName, monthStr, false);
+    res.ok = true;
+    res.requireRefresh = true;
+    res.affectedMonths = affectedMonths;
     if (undoId) {
       res.undoId = undoId;
+      res.undoToken = undoId;
       res.undoLabel = `已儲存 ${undoEntries.length} 項時段變更`;
     }
     return res;
@@ -527,7 +764,13 @@ function apiSaveScheduleSettings(groupId, userId, startHour, endHour, defaultWee
       invalidateUserCache(groupId);
     }
 
-    return apiGetMonthData(groupId, userId, user.displayName, currentMonthStr, false);
+    const targetYm = currentMonthStr || Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+    invalidateMonthCache(groupId, targetYm, { includeAdjacent: true });
+
+    const res = apiGetMonthData(groupId, userId, user.displayName, currentMonthStr, false);
+    res.ok = true;
+    res.affectedMonths = [shiftYearMonth(targetYm, -1), targetYm, shiftYearMonth(targetYm, 1)];
+    return res;
   } finally {
     lock.releaseLock();
   }
@@ -573,7 +816,11 @@ function apiBookSlot(groupId, userId, displayName, monthStr, dateStr, hour, sile
     }
 
     if (targetIdx === -1 || data[targetIdx][4] !== 'OPEN') {
-      throw new Error('此時段已被搶走或尚未開放，畫面將自動刷新。');
+      return {
+        ok: false,
+        errorCode: 'SLOT_CONFLICT',
+        message: '此時段剛剛已被預約，已為您更新最新課表'
+      };
     }
     if (weeklyBookedCount >= weeklyMax) {
       throw new Error(`該週已達上限（${weeklyMax} 堂），無法再預約。`);
@@ -583,6 +830,7 @@ function apiBookSlot(groupId, userId, displayName, monthStr, dateStr, hour, sile
     }
 
     const oldRow = data[targetIdx];
+    const now = new Date();
     const undoEntries = [{
       key: `${dateStr}_${hour}`,
       date: dateStr,
@@ -595,13 +843,23 @@ function apiBookSlot(groupId, userId, displayName, monthStr, dateStr, hour, sile
       expectedAfterTrainerId: user.userId
     }];
 
-    data[targetIdx][4] = 'BOOKED';
-    data[targetIdx][5] = user.userId;
-    data[targetIdx][6] = user.displayName;
-    data[targetIdx][7] = '未定';
-    data[targetIdx][8] = new Date();
+    const upsertRes = upsertScheduleRow(groupId, {
+      scheduleId: oldRow[0],
+      date: dateStr,
+      hour: Number(hour),
+      status: 'BOOKED',
+      trainerId: user.userId,
+      trainerName: user.displayName,
+      courseName: '未定',
+      updatedAt: now,
+      deductedTxId: oldRow[9] || ''
+    }, { sheet: sheet, data: data, lastCol: numCols });
 
-    sheet.getRange(1, 1, data.length, numCols).setValues(data);
+    const affectedMonths = getAffectedMonthsForDate(dateStr);
+    invalidateMonthCache(groupId, dateStr.slice(0, 7), {
+      dateStr: dateStr,
+      months: affectedMonths
+    });
 
     const label = `認領 ${formatShortDate(dateStr)} ${padHour(hour)}`;
     const undoId = saveUndoSnapshot(groupId, user.userId, label, undoEntries);
@@ -614,10 +872,26 @@ function apiBookSlot(groupId, userId, displayName, monthStr, dateStr, hour, sile
       );
     }
 
-    const res = apiGetMonthData(groupId, userId, user.displayName, monthStr, false);
-    res.undoId = undoId;
-    res.undoLabel = `已${label}`;
-    return res;
+    const updatedSlot = {
+      scheduleId: upsertRes.scheduleId,
+      date: dateStr,
+      hour: Number(hour),
+      status: 'BOOKED',
+      trainerId: user.userId,
+      trainerName: user.displayName,
+      trainerTag: tag,
+      deductedTxId: oldRow[9] || ''
+    };
+
+    return {
+      ok: true,
+      updatedSlots: [updatedSlot],
+      affectedMonths: affectedMonths,
+      undoToken: undoId,
+      undoId: undoId,
+      undoLabel: `已${label}`,
+      serverTimestamp: Date.now()
+    };
   } finally {
     lock.releaseLock();
   }
@@ -667,7 +941,11 @@ function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDa
     }
 
     if (oldIdx === -1 || data[oldIdx][4] !== 'BOOKED') {
-      throw new Error('找不到原預約紀錄，可能已被取消。');
+      return {
+        ok: false,
+        errorCode: 'SLOT_CONFLICT',
+        message: '找不到原預約紀錄，可能已被取消，已為您更新最新課表'
+      };
     }
     const oldRow = data[oldIdx];
     if (oldRow[5] !== user.userId && user.role !== 'student') {
@@ -680,11 +958,19 @@ function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDa
     const tUser = trainerId ? getUser(groupId, trainerId) : null;
     const tag = (tUser && tUser.avatarEmoji) ? tUser.avatarEmoji : trainerName;
     const undoEntries = [];
+    const updatedSlots = [];
+    const ctx = { sheet: sheet, data: data, lastCol: numCols };
     let actionLabel = '';
+
+    const affectedMonthsSet = new Set(getAffectedMonthsForDate(oldDateStr));
 
     if (newDateStr) {
       if (newIdx === -1 || data[newIdx][4] !== 'OPEN') {
-        throw new Error('目標新時段已被佔用或未開放。');
+        return {
+          ok: false,
+          errorCode: 'SLOT_CONFLICT',
+          message: '目標新時段已被佔用或未開放，已為您更新最新課表'
+        };
       }
       if (weeklyBookedExclOld >= weeklyMax) {
         throw new Error(`目標週次已達每週上限（${weeklyMax} 堂）。`);
@@ -693,6 +979,7 @@ function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDa
         throw new Error(`目標日期已達單日上限（${config.dailyMax} 堂）。`);
       }
 
+      const newRowBefore = data[newIdx];
       undoEntries.push({
         key: `${oldDateStr}_${oldHour}`,
         date: oldDateStr,
@@ -711,24 +998,61 @@ function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDa
         beforeStatus: 'OPEN',
         beforeTrainerId: '',
         beforeTrainerName: '',
-        beforeCourseName: data[newIdx][7] || '未定',
+        beforeCourseName: newRowBefore[7] || '未定',
         expectedAfterStatus: 'BOOKED',
         expectedAfterTrainerId: trainerId
       });
 
-      data[oldIdx][4] = 'OPEN';
-      data[oldIdx][5] = '';
-      data[oldIdx][6] = '';
-      data[oldIdx][7] = '未定';
-      data[oldIdx][8] = now;
+      const oldUpsert = upsertScheduleRow(groupId, {
+        scheduleId: oldRow[0],
+        date: oldDateStr,
+        hour: Number(oldHour),
+        status: 'OPEN',
+        trainerId: '',
+        trainerName: '',
+        courseName: '未定',
+        updatedAt: now,
+        deductedTxId: oldRow[9] || ''
+      }, ctx);
 
-      data[newIdx][4] = 'BOOKED';
-      data[newIdx][5] = trainerId;
-      data[newIdx][6] = trainerName;
-      data[newIdx][7] = '未定';
-      data[newIdx][8] = now;
+      const newUpsert = upsertScheduleRow(groupId, {
+        scheduleId: newRowBefore[0],
+        date: newDateStr,
+        hour: Number(newHour),
+        status: 'BOOKED',
+        trainerId: trainerId,
+        trainerName: trainerName,
+        courseName: '未定',
+        updatedAt: now,
+        deductedTxId: newRowBefore[9] || ''
+      }, ctx);
 
-      sheet.getRange(1, 1, data.length, numCols).setValues(data);
+      updatedSlots.push({
+        scheduleId: oldUpsert.scheduleId,
+        date: oldDateStr,
+        hour: Number(oldHour),
+        status: 'OPEN',
+        trainerId: '',
+        trainerName: '',
+        trainerTag: '',
+        deductedTxId: oldRow[9] || ''
+      });
+      updatedSlots.push({
+        scheduleId: newUpsert.scheduleId,
+        date: newDateStr,
+        hour: Number(newHour),
+        status: 'BOOKED',
+        trainerId: trainerId,
+        trainerName: trainerName,
+        trainerTag: tag,
+        deductedTxId: newRowBefore[9] || ''
+      });
+
+      getAffectedMonthsForDate(newDateStr).forEach(m => affectedMonthsSet.add(m));
+      const affectedMonths = Array.from(affectedMonthsSet);
+      invalidateMonthCache(groupId, oldDateStr.slice(0, 7), { dateStr: oldDateStr, months: affectedMonths });
+      invalidateMonthCache(groupId, newDateStr.slice(0, 7), { dateStr: newDateStr, months: affectedMonths });
+
       actionLabel = `改期 ${formatShortDate(oldDateStr)} ${padHour(oldHour)} → ${formatShortDate(newDateStr)} ${padHour(newHour)}`;
 
       if (!silentPush) {
@@ -750,13 +1074,32 @@ function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDa
         expectedAfterTrainerId: ''
       });
 
-      data[oldIdx][4] = 'OPEN';
-      data[oldIdx][5] = '';
-      data[oldIdx][6] = '';
-      data[oldIdx][7] = '未定';
-      data[oldIdx][8] = now;
+      const oldUpsert = upsertScheduleRow(groupId, {
+        scheduleId: oldRow[0],
+        date: oldDateStr,
+        hour: Number(oldHour),
+        status: 'OPEN',
+        trainerId: '',
+        trainerName: '',
+        courseName: '未定',
+        updatedAt: now,
+        deductedTxId: oldRow[9] || ''
+      }, ctx);
 
-      sheet.getRange(1, 1, data.length, numCols).setValues(data);
+      updatedSlots.push({
+        scheduleId: oldUpsert.scheduleId,
+        date: oldDateStr,
+        hour: Number(oldHour),
+        status: 'OPEN',
+        trainerId: '',
+        trainerName: '',
+        trainerTag: '',
+        deductedTxId: oldRow[9] || ''
+      });
+
+      const affectedMonths = Array.from(affectedMonthsSet);
+      invalidateMonthCache(groupId, oldDateStr.slice(0, 7), { dateStr: oldDateStr, months: affectedMonths });
+
       actionLabel = `取消 ${formatShortDate(oldDateStr)} ${padHour(oldHour)}`;
 
       if (!silentPush) {
@@ -767,11 +1110,17 @@ function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDa
       }
     }
 
+    const affectedMonths = Array.from(affectedMonthsSet);
     const undoId = saveUndoSnapshot(groupId, user.userId, actionLabel, undoEntries);
-    const res = apiGetMonthData(groupId, userId, user.displayName, monthStr, false);
-    res.undoId = undoId;
-    res.undoLabel = `已${actionLabel}`;
-    return res;
+    return {
+      ok: true,
+      updatedSlots: updatedSlots,
+      affectedMonths: affectedMonths,
+      undoToken: undoId,
+      undoId: undoId,
+      undoLabel: `已${actionLabel}`,
+      serverTimestamp: Date.now()
+    };
   } finally {
     lock.releaseLock();
   }
@@ -1108,6 +1457,7 @@ function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRu
 
     const now = new Date();
     const undoEntries = [];
+    const modifiedMonthsSet = new Set();
 
     parsedSlots.forEach(ps => {
       const key = `${ps.date}_${ps.hour}`;
@@ -1132,12 +1482,16 @@ function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRu
         sheetData[idx][6] = ps.trainerName;
         sheetData[idx][7] = '未定';
         sheetData[idx][8] = now;
+        modifiedMonthsSet.add(ps.date.slice(0, 7));
       }
     });
 
+    const newDayNotesByMonth = {};
     parsedDayNotes.forEach(dn => {
       const key = `${dn.date}_-1`;
       const existing = dbSlots[key];
+      const ym = dn.date.slice(0, 7);
+      modifiedMonthsSet.add(ym);
       if (existing) {
         const idx = existing.idx;
         sheetData[idx][4] = 'DAY_NOTE';
@@ -1146,11 +1500,28 @@ function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRu
         sheetData[idx][7] = dn.note;
         sheetData[idx][8] = now;
       } else {
-        sheetData.push([generateSchedId(), groupId, "'" + dn.date, -1, 'DAY_NOTE', '', '', dn.note, now, '']);
+        if (!newDayNotesByMonth[ym]) newDayNotesByMonth[ym] = [];
+        newDayNotesByMonth[ym].push([generateSchedId(), groupId, "'" + dn.date, -1, 'DAY_NOTE', '', '', dn.note, now, '']);
       }
     });
 
-    sheet.getRange(1, 1, sheetData.length, numCols).setValues(sheetData);
+    const modifiedMonths = Array.from(modifiedMonthsSet);
+    modifiedMonths.forEach(ym => {
+      const monthRows = [];
+      for (let i = 1; i < sheetData.length; i++) {
+        if (sheetData[i][1] !== groupId) continue;
+        if (formatDateCell(sheetData[i][2]).slice(0, 7) !== ym) continue;
+        monthRows.push(sheetData[i].slice());
+      }
+      (newDayNotesByMonth[ym] || []).forEach(nr => monthRows.push(nr));
+      replaceMonthScheduleRows(groupId, ym, monthRows);
+    });
+
+    invalidateMonthCache(groupId, resolvedMonthStr, {
+      includeAdjacent: true,
+      months: modifiedMonths
+    });
+
     const undoId = saveUndoSnapshot(groupId, userId, `匯入 ${resolvedMonthStr} 課表`, undoEntries);
 
     if (!silentPush) {
@@ -1160,16 +1531,25 @@ function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRu
       );
     }
 
+    const affectedMonths = Array.from(new Set([
+      shiftYearMonth(resolvedMonthStr, -1),
+      resolvedMonthStr,
+      shiftYearMonth(resolvedMonthStr, 1),
+      ...modifiedMonths
+    ]));
     const updatedMonth = apiGetMonthData(groupId, userId, user.displayName, resolvedMonthStr, false);
     if (undoId) {
       updatedMonth.undoId = undoId;
+      updatedMonth.undoToken = undoId;
       updatedMonth.undoLabel = `已匯入 ${resolvedMonthStr} 課表`;
     }
     return {
+      ok: true,
       valid: true,
       errors: [],
       warnings: warnings,
       summary: '✅ 課表已成功匯入並同步更新！',
+      affectedMonths: affectedMonths,
       monthData: updatedMonth
     };
   } finally {

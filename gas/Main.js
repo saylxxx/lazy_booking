@@ -155,7 +155,18 @@ function handleCalendarApiPost(payload) {
     switch (action) {
       case 'getMonthData':
       case 'apiGetMonthData':
-        data = apiGetMonthData(resolvedGroupId, verifiedUserId, resolvedDisplayName, payload.monthStr, payload.autoJump === true);
+        data = apiGetMonthData(
+          resolvedGroupId,
+          verifiedUserId,
+          resolvedDisplayName,
+          payload.monthStr || payload.yearMonth,
+          payload.autoJump === true,
+          payload.includeExportText === true
+        );
+        break;
+      case 'getExportText':
+      case 'apiGetExportText':
+        data = apiGetExportText(resolvedGroupId, verifiedUserId, payload.yearMonth || payload.monthStr);
         break;
       case 'saveStudentMonthChanges':
       case 'apiSaveStudentMonthChanges':
