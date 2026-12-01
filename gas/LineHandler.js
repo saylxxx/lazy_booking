@@ -76,13 +76,14 @@ function handleGroupTextMessage(groupId, event) {
   const rawText = (event && event.message && event.message.text) || '';
   const normalized = String(rawText).trim().toLowerCase();
 
-  // 僅限測試群組生效的 /test 開發工具列（非測試群組完全靜默忽略）
+  // 雙重安全鎖：僅當 isAdmin && isTestGroup（canUseTestTools === true）時才觸發 /test 工具列，其餘一律靜默忽略
   if (normalized === '/test') {
-    if (event && event.source && event.source.type === 'group' && isTestGroup(groupId)) {
+    if (event && event.source && event.source.type === 'group') {
       const userId = event.source.userId || '';
       const user = userId ? ensureUserRegistered(groupId, userId) : null;
       const role = (user && user.role) ? user.role : 'trainer';
-      if (event.replyToken) {
+      const caps = resolveUserCapabilities(role, isSystemAdmin(userId), isTestGroup(groupId));
+      if (caps.canUseTestTools && event.replyToken) {
         replyMessages(event.replyToken, [buildTestToolbarCard(groupId, role)], groupId);
       }
     }
@@ -95,12 +96,71 @@ function handleGroupTextMessage(groupId, event) {
   }
 }
 
+function switchTestGroupRole(groupId, userId, targetRole) {
+  if (!groupId || !userId) {
+    return { ok: false, errorCode: 'FORBIDDEN', message: '無效的群組或使用者' };
+  }
+  const existing = getUser(groupId, userId);
+  const currentRole = (existing && existing.role) ? existing.role : 'trainer';
+  const caps = resolveUserCapabilities(currentRole, isSystemAdmin(userId), isTestGroup(groupId));
+  if (!caps.canUseTestTools) {
+    return { ok: false, errorCode: 'FORBIDDEN', message: '僅限系統管理員於測試群組操作' };
+  }
+
+  const normalizedRole = targetRole === 'student' ? 'student' : 'trainer';
+  const displayName = (existing && existing.displayName) ? existing.displayName : fetchGroupMemberName(groupId, userId);
+  let statusNote = '';
+  let dummyStudentActivated = false;
+  let dummyStudentCleared = false;
+
+  if (normalizedRole === 'trainer') {
+    // 1. 將操作者切換為真實教練
+    upsertUser(groupId, userId, displayName, 'trainer', 'active', true);
+
+    // 2. 檢查該測試群組是否已有其他 active 學生；若無則自動建立或啟用虛擬學生替身
+    const activeUsers = getActiveGroupUsers(groupId);
+    const hasOtherActiveStudent = activeUsers.some(u => u.role === 'student' && u.userId !== userId);
+    if (!hasOtherActiveStudent) {
+      upsertUser(groupId, TEST_DUMMY_STUDENT_ID, TEST_DUMMY_STUDENT_NAME, 'student', 'active', true);
+      dummyStudentActivated = true;
+      statusNote = '✅ 已切換為「真實教練」（已自動啟用測試學生替身並清除快取），請直接點下方按鈕開啟 LIFF 實測！';
+    } else {
+      statusNote = '✅ 已切換為「真實教練」並清除快取，請直接點下方按鈕開啟 LIFF 實測！';
+    }
+  } else {
+    // 還原為學生管理員：嚴禁被「尚未設定學生管理員」檢查擋下，先停用虛擬替身再還原操作者角色
+    if (getUser(groupId, TEST_DUMMY_STUDENT_ID)) {
+      markUserLeft(groupId, TEST_DUMMY_STUDENT_ID);
+      dummyStudentCleared = true;
+    }
+    upsertUser(groupId, userId, displayName, 'student', 'active', true);
+    statusNote = '✅ 已還原為「學生管理員」（已停用測試學生替身並清除快取），隨時可開啟 LIFF 管理課表！';
+  }
+
+  invalidateUserCache(groupId, userId);
+  invalidateUserCache(groupId, TEST_DUMMY_STUDENT_ID);
+  invalidateGroupCache(groupId);
+  const todayYm = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+  invalidateMonthCache(groupId, todayYm, { includeAdjacent: true });
+
+  return {
+    ok: true,
+    role: normalizedRole,
+    dummyStudentActivated: dummyStudentActivated,
+    dummyStudentCleared: dummyStudentCleared,
+    statusNote: statusNote
+  };
+}
+
 function handleTestPostback(groupId, event, replyFallbackId) {
-  if (!isTestGroup(groupId)) return;
+  const userId = (event && event.source && event.source.userId) || '';
+  const user = userId ? getUser(groupId, userId) : null;
+  const caps = resolveUserCapabilities(user ? user.role : 'trainer', isSystemAdmin(userId), isTestGroup(groupId));
+  if (!caps.canUseTestTools) return;
+
   const fallbackTo = replyFallbackId || groupId;
   const params = parseQueryString((event && event.postback && event.postback.data) || '');
   const action = params.action;
-  const userId = (event && event.source && event.source.userId) || '';
 
   if (action === 'test_run_all') {
     const report = runSelfTests();
@@ -110,41 +170,11 @@ function handleTestPostback(groupId, event, replyFallbackId) {
   }
 
   if (action === 'test_switch_role') {
-    if (!userId || !isTestGroup(groupId)) return;
+    if (!userId) return;
     const targetRole = params.role === 'student' ? 'student' : 'trainer';
-    const existing = getUser(groupId, userId);
-    const displayName = (existing && existing.displayName) ? existing.displayName : fetchGroupMemberName(groupId, userId);
-    let statusNote = '';
-
-    if (targetRole === 'trainer') {
-      // 1. 將操作者切換為真實教練
-      upsertUser(groupId, userId, displayName, 'trainer', 'active', true);
-
-      // 2. 僅在 TEST_GROUP_ID 檢查是否已有其他 active 學生；若無則自動建立／啟用虛擬學生替身
-      const activeUsers = getActiveGroupUsers(groupId);
-      const hasOtherActiveStudent = activeUsers.some(u => u.role === 'student' && u.userId !== userId);
-      if (!hasOtherActiveStudent) {
-        upsertUser(groupId, TEST_DUMMY_STUDENT_ID, TEST_DUMMY_STUDENT_NAME, 'student', 'active', true);
-        statusNote = '✅ 已切換為「真實教練」（已自動啟用測試學生替身並清除快取），請直接點下方按鈕開啟 LIFF 實測！';
-      } else {
-        statusNote = '✅ 已切換為「真實教練」並清除快取，請直接點下方按鈕開啟 LIFF 實測！';
-      }
-    } else {
-      // 還原為學生管理員：不進行「尚未設定學生管理員」檢查，先停用虛擬學生替身再還原操作者角色
-      if (getUser(groupId, TEST_DUMMY_STUDENT_ID)) {
-        markUserLeft(groupId, TEST_DUMMY_STUDENT_ID);
-      }
-      upsertUser(groupId, userId, displayName, 'student', 'active', true);
-      statusNote = '✅ 已還原為「學生管理員」（已停用測試學生替身並清除快取），隨時可開啟 LIFF 管理課表！';
-    }
-
-    invalidateUserCache(groupId, userId);
-    invalidateUserCache(groupId, TEST_DUMMY_STUDENT_ID);
-    invalidateGroupCache(groupId);
-    const todayYm = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
-    invalidateMonthCache(groupId, todayYm, { includeAdjacent: true });
-
-    replyMessages(event.replyToken, [buildTestToolbarCard(groupId, targetRole, statusNote)], fallbackTo);
+    const res = switchTestGroupRole(groupId, userId, targetRole);
+    if (!res.ok) return;
+    replyMessages(event.replyToken, [buildTestToolbarCard(groupId, res.role, res.statusNote)], fallbackTo);
   }
 }
 
@@ -152,7 +182,6 @@ function handleGroupPostback(groupId, event) {
   if (!event.replyToken) return;
   const params = parseQueryString((event.postback && event.postback.data) || '');
   if (params.action === 'test_run_all' || params.action === 'test_switch_role') {
-    if (!isTestGroup(groupId)) return;
     handleTestPostback(groupId, event, groupId);
     return;
   }
@@ -316,7 +345,6 @@ function handlePostback(groupId, event, replyFallbackId) {
   const cache = CacheService.getScriptCache();
 
   if (action === 'test_run_all' || action === 'test_switch_role') {
-    if (!isTestGroup(groupId)) return;
     handleTestPostback(groupId, event, fallbackTo);
     return;
   }
@@ -343,6 +371,7 @@ function handlePostback(groupId, event, replyFallbackId) {
   }
 
   const user = ensureUserRegistered(groupId, userId);
+  const caps = resolveUserCapabilities(user.role, isSystemAdmin(userId), isTestGroup(groupId));
 
   if (action === 'panel_hub') {
     replyMessages(event.replyToken, [buildHubCard(groupId, userId, null)], fallbackTo);
@@ -357,6 +386,10 @@ function handlePostback(groupId, event, replyFallbackId) {
     return;
   }
   if (action === 'export_week_text') {
+    if (!caps.canExportSchedule) {
+      replyMessages(event.replyToken, [{ type: 'text', text: '🔒 您目前沒有匯出課表的權限' }], fallbackTo);
+      return;
+    }
     const monthParam = params.month || Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
     const includeOpen = params.open !== '0';
     const txt = generateFormattedMonthText(groupId, monthParam, includeOpen);
@@ -364,6 +397,10 @@ function handlePostback(groupId, event, replyFallbackId) {
     return;
   }
   if (action === 'today_deduct_menu') {
+    if (!caps.canManageLedger) {
+      replyMessages(event.replyToken, [{ type: 'text', text: '🔒 今日扣課僅限學生管理員操作' }], fallbackTo);
+      return;
+    }
     replyMessages(event.replyToken, [buildTodayDeductPickerCard(groupId, params.sched_id || '')], fallbackTo);
     return;
   }
@@ -389,6 +426,10 @@ function handlePostback(groupId, event, replyFallbackId) {
     return;
   }
   if (action === 'delta') {
+    if (!caps.canManageLedger) {
+      replyMessages(event.replyToken, [{ type: 'text', text: '🔒 扣課與增減堂數僅限學生管理員操作' }], fallbackTo);
+      return;
+    }
     handleDeltaAction(
       groupId,
       user,
@@ -404,6 +445,10 @@ function handlePostback(groupId, event, replyFallbackId) {
     return;
   }
   if (action === 'void') {
+    if (!caps.canManageLedger) {
+      replyMessages(event.replyToken, [{ type: 'text', text: '🔒 沖銷紀錄僅限學生管理員操作' }], fallbackTo);
+      return;
+    }
     handleVoidAction(groupId, user, params.tx_id, event.webhookEventId, event.replyToken, fallbackTo);
     return;
   }
@@ -416,7 +461,7 @@ function handlePostback(groupId, event, replyFallbackId) {
     return;
   }
   if (action === 'add_course_prompt') {
-    if (user.role !== 'student') {
+    if (!caps.canManageLedger) {
       replyMessages(event.replyToken, [{ type: 'text', text: '🔒 新增專項僅限學生操作' }], fallbackTo);
       return;
     }
@@ -425,7 +470,7 @@ function handlePostback(groupId, event, replyFallbackId) {
     return;
   }
   if (action === 'demo_seed') {
-    if (user.role !== 'student') {
+    if (!caps.canManageLedger) {
       replyMessages(event.replyToken, [{ type: 'text', text: '🔒 一鍵測試僅限學生操作' }], fallbackTo);
       return;
     }
@@ -440,16 +485,16 @@ function handlePostback(groupId, event, replyFallbackId) {
     return;
   }
   if (action === 'reset_ask') {
-    if (user.role !== 'student') {
-      replyMessages(event.replyToken, [{ type: 'text', text: '🔒 一鍵清空僅限學生操作' }], fallbackTo);
+    if (!caps.canResetGroupData) {
+      replyMessages(event.replyToken, [{ type: 'text', text: '🔒 一鍵清空僅限系統管理員操作' }], fallbackTo);
       return;
     }
     replyMessages(event.replyToken, [buildSettingsSubPanel({ type: 'confirm_reset', text: '⚠️ 確定清空本群所有紀錄與排課？' })], fallbackTo);
     return;
   }
   if (action === 'reset_confirm') {
-    if (user.role !== 'student') {
-      replyMessages(event.replyToken, [{ type: 'text', text: '🔒 一鍵清空僅限學生操作' }], fallbackTo);
+    if (!caps.canResetGroupData) {
+      replyMessages(event.replyToken, [{ type: 'text', text: '🔒 一鍵清空僅限系統管理員操作' }], fallbackTo);
       return;
     }
     initSheets();
@@ -471,6 +516,12 @@ function handleTextMessage(groupId, event, replyFallbackId) {
   const addFlagKey = `add_course_${groupId}_${userId}`;
   if (cache.get(addFlagKey)) {
     cache.remove(addFlagKey);
+    const curUser = ensureUserRegistered(groupId, userId);
+    const curCaps = resolveUserCapabilities(curUser.role, isSystemAdmin(userId), isTestGroup(groupId));
+    if (!curCaps.canManageLedger) {
+      replyMessages(event.replyToken, [{ type: 'text', text: '🔒 新增專項僅限學生操作' }], fallbackTo);
+      return;
+    }
     if (['取消', 'cancel'].includes(rawText.toLowerCase())) {
       replyMessages(event.replyToken, [{ type: 'text', text: '❎ 已取消新增專項' }], fallbackTo);
       return;
@@ -524,7 +575,8 @@ function handleTextMessage(groupId, event, replyFallbackId) {
 
     if (isBatchCmd && pairs.length > 0) {
       const user = ensureUserRegistered(groupId, userId);
-      if (user.role !== 'student') {
+      const caps = resolveUserCapabilities(user.role, isSystemAdmin(userId), isTestGroup(groupId));
+      if (!caps.canManageLedger) {
         replyMessages(event.replyToken, [{ type: 'text', text: '🔒 批次調整僅限學生操作' }], fallbackTo);
         return;
       }
@@ -552,6 +604,11 @@ function handleTextMessage(groupId, event, replyFallbackId) {
 // ==========================================
 function handleDeltaAction(groupId, user, courseName, val, force, usePool, scheduleId, webhookEventId, replyToken, replyFallbackId) {
   const fallbackTo = replyFallbackId || user.userId || groupId;
+  const caps = resolveUserCapabilities(user && user.role, isSystemAdmin(user && user.userId), isTestGroup(groupId));
+  if (!caps.canManageLedger) {
+    replyMessages(replyToken, [{ type: 'text', text: '🔒 扣課與增減堂數僅限學生管理員操作' }], fallbackTo);
+    return;
+  }
   const courses = getActiveCourses(groupId);
   const targetCourse = courses.find(c => c.courseName === courseName);
   if (!targetCourse) {
@@ -560,10 +617,6 @@ function handleDeltaAction(groupId, user, courseName, val, force, usePool, sched
   }
 
   if (val > 0) {
-    if (user.role !== 'student') {
-      replyMessages(replyToken, [{ type: 'text', text: '🔒 加課 (+1) 僅限學生操作' }], fallbackTo);
-      return;
-    }
     const txId = generateTxId();
     appendLedgerRow(txId, groupId, user, 'PURCHASE', courseName, 1, '面板 +1', '', '', webhookEventId);
     replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: `✅ ${user.displayName}：${courseName} +1`, voidTxId: txId })], fallbackTo);
@@ -618,6 +671,11 @@ function handleDeltaAction(groupId, user, courseName, val, force, usePool, sched
 
 function handleVoidAction(groupId, user, targetTxId, webhookEventId, replyToken, replyFallbackId) {
   const fallbackTo = replyFallbackId || user.userId || groupId;
+  const caps = resolveUserCapabilities(user && user.role, isSystemAdmin(user && user.userId), isTestGroup(groupId));
+  if (!caps.canManageLedger) {
+    replyMessages(replyToken, [{ type: 'text', text: '🔒 沖銷紀錄僅限學生管理員操作' }], fallbackTo);
+    return;
+  }
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.LEDGER);
   const data = sheet.getDataRange().getValues();
   const targetRows = [];

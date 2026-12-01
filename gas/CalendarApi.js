@@ -23,6 +23,12 @@ function requireActiveGroupMember(groupId, userId) {
   return user;
 }
 
+function getUserCapabilitiesForGroup(groupId, user) {
+  const isAdmin = isSystemAdmin(user && user.userId);
+  const capabilities = resolveUserCapabilities(user && user.role, isAdmin, isTestGroup(groupId));
+  return { isAdmin: isAdmin, capabilities: capabilities };
+}
+
 function getAffectedMonthsForDate(dateStr) {
   if (!dateStr || String(dateStr).length < 10) return [];
   const cleanDate = formatDateCell(dateStr);
@@ -199,11 +205,16 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump, inclu
     }
   }
 
+  const isAdmin = isSystemAdmin(user.userId);
+  const capabilities = resolveUserCapabilities(user.role, isAdmin, isTestGroup(groupId));
+
   const currentUser = {
     userId: user.userId,
     displayName: user.displayName,
     role: user.role,
-    avatarEmoji: user.avatarEmoji || ''
+    avatarEmoji: user.avatarEmoji || '',
+    isAdmin: isAdmin,
+    capabilities: capabilities
   };
 
   const result = {
@@ -214,7 +225,9 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump, inclu
       userId: user.userId,
       displayName: user.displayName,
       role: user.role,
-      avatarEmoji: user.avatarEmoji || ''
+      avatarEmoji: user.avatarEmoji || '',
+      isAdmin: isAdmin,
+      capabilities: capabilities
     },
     hasStudent: shared.hasStudent,
     trainers: shared.trainers,
@@ -246,7 +259,11 @@ function apiGetExportText(groupId, userId, yearMonth) {
   if (!grp.ok || grp.needSelectGroup) return grp;
   groupId = grp.groupId;
 
-  requireActiveGroupMember(groupId, userId);
+  const user = requireActiveGroupMember(groupId, userId);
+  const auth = getUserCapabilitiesForGroup(groupId, user);
+  if (!auth.capabilities.canExportSchedule) {
+    return { ok: false, errorCode: 'FORBIDDEN', message: '您目前沒有匯出課表的權限' };
+  }
   const targetMonth = yearMonth || Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
   const config = getScheduleConfig(groupId);
   const groupUsers = getActiveGroupUsers(groupId);
@@ -299,7 +316,8 @@ function apiUndoScheduleAction(groupId, userId, undoId, monthStr, silentPush) {
     if (snap.groupId !== groupId) throw new Error('群組不符，無法執行復原。');
 
     const user = requireActiveGroupMember(groupId, userId);
-    if (snap.userId !== user.userId && user.role !== 'student') {
+    const auth = getUserCapabilitiesForGroup(groupId, user);
+    if (snap.userId !== user.userId && !auth.capabilities.canManageSchedule) {
       throw new Error('僅限原操作者或學生管理員可復原此操作。');
     }
 
@@ -448,6 +466,10 @@ function apiSaveMyEmoji(groupId, userId, displayName, emoji, currentMonthStr) {
   if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
     const user = requireActiveGroupMember(groupId, userId);
+    const auth = getUserCapabilitiesForGroup(groupId, user);
+    if (!auth.capabilities.canSetEmoji) {
+      return { ok: false, errorCode: 'FORBIDDEN', message: '僅限教練可設定個人代表符號' };
+    }
     const cleanEmoji = String(emoji || '').trim();
 
     if (cleanEmoji.length > 8) {
@@ -492,7 +514,8 @@ function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, 
   if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
     const user = requireActiveGroupMember(groupId, userId);
-    if (user.role !== 'student') {
+    const auth = getUserCapabilitiesForGroup(groupId, user);
+    if (!auth.capabilities.canManageSchedule) {
       return { ok: false, errorCode: 'FORBIDDEN', message: '僅限學生管理員可修改開放與禁排時段' };
     }
 
@@ -703,7 +726,8 @@ function apiSaveScheduleSettings(groupId, userId, startHour, endHour, defaultWee
   if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
     const user = requireActiveGroupMember(groupId, userId);
-    if (user.role !== 'student') {
+    const auth = getUserCapabilitiesForGroup(groupId, user);
+    if (!auth.capabilities.canManageSchedule) {
       return { ok: false, errorCode: 'FORBIDDEN', message: '僅限學生管理員可修改排課設定' };
     }
 
@@ -789,6 +813,10 @@ function apiBookSlot(groupId, userId, displayName, monthStr, dateStr, hour, sile
   if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
     const user = requireActiveGroupMember(groupId, userId);
+    const auth = getUserCapabilitiesForGroup(groupId, user);
+    if (!auth.capabilities.canBookSlots && !auth.capabilities.canPreviewTrainerView) {
+      return { ok: false, errorCode: 'FORBIDDEN', message: '僅限教練可認領預約時段' };
+    }
     const config = getScheduleConfig(groupId);
     const weekStartStr = getSundayStr(parseYmd(dateStr));
     const weeklyMax = getWeeklyMax(groupId, weekStartStr, config.defaultWeeklyMax);
@@ -910,6 +938,10 @@ function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDa
   if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
     const user = requireActiveGroupMember(groupId, userId);
+    const auth = getUserCapabilitiesForGroup(groupId, user);
+    if (!auth.capabilities.canBookSlots && !auth.capabilities.canManageSchedule && !auth.capabilities.canPreviewTrainerView) {
+      return { ok: false, errorCode: 'FORBIDDEN', message: '您目前沒有異動預約時段的權限' };
+    }
     const config = getScheduleConfig(groupId);
     const targetWeekStart = getSundayStr(parseYmd(newDateStr || oldDateStr));
     const weeklyMax = getWeeklyMax(groupId, targetWeekStart, config.defaultWeeklyMax);
@@ -952,8 +984,8 @@ function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDa
       };
     }
     const oldRow = data[oldIdx];
-    if (oldRow[5] !== user.userId && user.role !== 'student') {
-      throw new Error('僅限原預約教練或學生管理員可異動此時段。');
+    if (oldRow[5] !== user.userId && !auth.capabilities.canManageSchedule) {
+      return { ok: false, errorCode: 'FORBIDDEN', message: '僅限原預約教練或學生管理員可異動此時段。' };
     }
 
     const now = new Date();
@@ -1237,7 +1269,8 @@ function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRu
   if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
     const user = requireActiveGroupMember(groupId, userId);
-    if (user.role !== 'student') {
+    const auth = getUserCapabilitiesForGroup(groupId, user);
+    if (!auth.capabilities.canManageSchedule) {
       return { ok: false, errorCode: 'FORBIDDEN', message: '僅限學生管理員可執行課表匯入' };
     }
 

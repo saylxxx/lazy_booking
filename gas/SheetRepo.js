@@ -377,6 +377,36 @@ function isTestGroup(groupId) {
   return Boolean(groupId && testGroupId && String(groupId).trim() === testGroupId);
 }
 
+function getAdminUserIds() {
+  const raw = String(PropertiesService.getScriptProperties().getProperty('ADMIN_USER_IDS') || '');
+  return raw
+    .split(',')
+    .map(id => id.trim())
+    .filter(Boolean);
+}
+
+function isSystemAdmin(userId) {
+  const cleanId = String(userId || '').trim();
+  if (!cleanId) return false;
+  return getAdminUserIds().includes(cleanId);
+}
+
+function resolveUserCapabilities(role, isAdmin, isTestGroupFlag) {
+  const r = String(role || '').trim();
+  const admin = Boolean(isAdmin);
+  const testGrp = Boolean(isTestGroupFlag);
+  return {
+    canManageSchedule: r === 'student',
+    canBookSlots: r === 'trainer',
+    canSetEmoji: r === 'trainer',
+    canExportSchedule: Boolean(r),
+    canManageLedger: r === 'student',
+    canPreviewTrainerView: admin,
+    canUseTestTools: Boolean(admin && testGrp),
+    canResetGroupData: admin
+  };
+}
+
 function computeSha256Hex(rawText) {
   const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(rawText || ''));
   return bytes.map(b => ((b < 0 ? b + 256 : b).toString(16).padStart(2, '0'))).join('');

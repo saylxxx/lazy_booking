@@ -50,9 +50,41 @@ function getCurrentUser() {
   return state.monthData.currentUser || state.monthData.user || null;
 }
 
-function isStudentView() {
+function getUserCapabilities() {
   const u = getCurrentUser();
-  return !!(u && u.role === 'student' && !state.previewAsTrainer);
+  if (!u) {
+    return {
+      canManageSchedule: false,
+      canBookSlots: false,
+      canSetEmoji: false,
+      canExportSchedule: false,
+      canManageLedger: false,
+      canPreviewTrainerView: false,
+      canUseTestTools: false,
+      canResetGroupData: false
+    };
+  }
+  if (u.capabilities && typeof u.capabilities === 'object') {
+    return u.capabilities;
+  }
+  // 向後相容防呆：未提供 capabilities 時回退安全預設值（不預設賦予 Admin 特權）
+  const role = u.role || '';
+  const isAdmin = Boolean(u.isAdmin);
+  return {
+    canManageSchedule: role === 'student',
+    canBookSlots: role === 'trainer',
+    canSetEmoji: role === 'trainer',
+    canExportSchedule: Boolean(role),
+    canManageLedger: role === 'student',
+    canPreviewTrainerView: isAdmin,
+    canUseTestTools: false,
+    canResetGroupData: isAdmin
+  };
+}
+
+function isStudentView() {
+  const caps = getUserCapabilities();
+  return Boolean(caps.canManageSchedule && !state.previewAsTrainer);
 }
 
 function renderCalendar() {
@@ -535,8 +567,8 @@ async function selectGroup(targetGroupId, triggerBtn) {
 // 視角切換與月曆操作
 // ==========================================
 function togglePreviewRole() {
-  const u = getCurrentUser();
-  if (!u || u.role !== 'student') return;
+  const caps = getUserCapabilities();
+  if (!caps.canPreviewTrainerView || !caps.canManageSchedule) return;
 
   if (Object.keys(state.pendingChanges).length > 0 || Object.keys(state.pendingWeeklyOverrides).length > 0) {
     if (!confirm('目前有尚未儲存的時段修改，切換視角將放棄未存檔修改，確定嗎？')) return;
@@ -628,10 +660,10 @@ function renderAll() {
     switchBtn.style.display = (state.groups && state.groups.length > 1) ? 'inline-block' : 'none';
   }
 
-  // 僅當後端確認真實身分為學生管理員時，才顯示右上角視角切換與管理功能
-  const realIsStudent = currentUser.role === 'student';
+  // 依 capabilities 控制右上角「教練視角預覽」切換按鈕（一般非 Admin 學生隱藏）
+  const caps = getUserCapabilities();
   const prevBtn = document.getElementById('btnRolePreview');
-  if (realIsStudent) {
+  if (caps.canPreviewTrainerView && caps.canManageSchedule) {
     prevBtn.style.display = 'inline-block';
     prevBtn.textContent = state.previewAsTrainer ? '🔄 回學生編輯' : '🔄 教練視角';
   } else {
@@ -645,9 +677,24 @@ function renderAll() {
   badge.textContent = isStudent ? `學生｜${myTag}` : (state.previewAsTrainer ? `教練預覽｜${myTag}` : `教練｜${myTag}`);
   badge.className = isStudent ? 'badge' : 'badge trainer';
 
-  document.getElementById('studentControls').style.display = isStudent ? 'flex' : 'none';
-  document.getElementById('studentBottomBar').style.display = isStudent ? 'flex' : 'none';
-  document.getElementById('trainerControls').style.display = isStudent ? 'none' : 'flex';
+  const studentControlsEl = document.getElementById('studentControls');
+  const studentBottomBarEl = document.getElementById('studentBottomBar');
+  const trainerControlsEl = document.getElementById('trainerControls');
+  studentControlsEl.style.display = isStudent ? 'flex' : 'none';
+  studentBottomBarEl.style.display = isStudent ? 'flex' : 'none';
+  trainerControlsEl.style.display = isStudent ? 'none' : 'flex';
+
+  // 細粒度按鈕依 capabilities 控制顯示
+  const myEmojiBtn = trainerControlsEl.querySelector('button[onclick="openMyEmojiModal()"]');
+  if (myEmojiBtn) myEmojiBtn.style.display = caps.canSetEmoji ? 'inline-block' : 'none';
+
+  document.querySelectorAll('button[onclick="openExportModal()"]').forEach(btn => {
+    btn.style.display = caps.canExportSchedule ? 'inline-block' : 'none';
+  });
+  document.querySelectorAll('button[onclick="openImportModal()"], button[onclick="openSettingsModal()"]').forEach(btn => {
+    btn.style.display = caps.canManageSchedule ? 'inline-block' : 'none';
+  });
+
   document.getElementById('dailyMaxVal').textContent = state.draftDailyMax;
 
   const mp = state.currentMonthStr.split('-');
@@ -910,6 +957,8 @@ function onModalSlotClick(dateStr, hour, triggerEl) {
 
 function handleCoachSlotAction(dateStr, hour, triggerEl) {
   if (state.inFlight) return;
+  const caps = getUserCapabilities();
+  if (!caps.canBookSlots && !(caps.canPreviewTrainerView && state.previewAsTrainer)) return;
   const key = `${dateStr}_${hour}`;
   if (state.syncingSlots.has(key)) return;
   const s = getEffectiveSlot(dateStr, hour);
@@ -1207,6 +1256,7 @@ async function execUndo() {
 }
 
 function openMyEmojiModal() {
+  if (!getUserCapabilities().canSetEmoji) return;
   const u = getCurrentUser();
   document.getElementById('myEmojiInput').value = (u && u.avatarEmoji) ? u.avatarEmoji : '';
   document.getElementById('myEmojiModalBg').style.display = 'flex';
@@ -1217,6 +1267,7 @@ function pickPresetEmoji(em) {
 }
 
 async function submitMyEmoji() {
+  if (!getUserCapabilities().canSetEmoji) return;
   if (state.inFlight) return;
   state.inFlight = true;
   state.activeWrites++;
@@ -1261,8 +1312,7 @@ async function submitMyEmoji() {
 }
 
 async function saveStudentMonth(notifyGroup) {
-  const u = getCurrentUser();
-  if (!u || u.role !== 'student') return;
+  if (!getUserCapabilities().canManageSchedule) return;
   if (state.inFlight) return;
   state.inFlight = true;
   state.activeWrites++;
@@ -1326,8 +1376,7 @@ async function saveStudentMonth(notifyGroup) {
 }
 
 function openSettingsModal() {
-  const u = getCurrentUser();
-  if (!u || u.role !== 'student') return;
+  if (!getUserCapabilities().canManageSchedule) return;
   const cfg = state.monthData.config;
   const sSel = document.getElementById('selStartHour');
   const eSel = document.getElementById('selEndHour');
@@ -1366,8 +1415,7 @@ function openSettingsModal() {
 }
 
 async function submitSettings() {
-  const u = getCurrentUser();
-  if (!u || u.role !== 'student') return;
+  if (!getUserCapabilities().canManageSchedule) return;
   if (state.inFlight) return;
   state.inFlight = true;
   state.activeWrites++;
@@ -1422,6 +1470,7 @@ async function submitSettings() {
 }
 
 async function openExportModal() {
+  if (!getUserCapabilities().canExportSchedule) return;
   const mode = state.exportMode || 'withOpen';
   const ta = document.getElementById('exportTextarea');
   const copyBtn = document.getElementById('btnCopyExport');
@@ -1487,8 +1536,7 @@ async function copyExportText() {
 }
 
 function openImportModal() {
-  const u = getCurrentUser();
-  if (!u || u.role !== 'student') return;
+  if (!getUserCapabilities().canManageSchedule) return;
   document.getElementById('importTextarea').value = '';
   document.getElementById('importErrBox').style.display = 'none';
   document.getElementById('importWarnBox').style.display = 'none';
@@ -1497,8 +1545,7 @@ function openImportModal() {
 }
 
 async function runImportText(dryRun) {
-  const u = getCurrentUser();
-  if (!u || u.role !== 'student') return;
+  if (!getUserCapabilities().canManageSchedule) return;
   if (state.inFlight) return;
   state.inFlight = true;
   if (!dryRun) {

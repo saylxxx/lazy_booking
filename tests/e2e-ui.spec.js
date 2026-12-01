@@ -2,11 +2,45 @@ const { test, expect } = require('@playwright/test');
 
 const MOCK_API_URL = 'http://127.0.0.1:4173/__mock_gas_api__';
 const MOCK_GROUP_ID = 'MOCK_GROUP_E2E';
+
+function buildCapabilities(role, isAdmin, isTestGroup = false) {
+  return {
+    canManageSchedule: role === 'student',
+    canBookSlots: role === 'trainer',
+    canSetEmoji: role === 'trainer',
+    canExportSchedule: Boolean(role),
+    canManageLedger: role === 'student',
+    canPreviewTrainerView: Boolean(isAdmin),
+    canUseTestTools: Boolean(isAdmin && isTestGroup),
+    canResetGroupData: Boolean(isAdmin)
+  };
+}
+
 const MOCK_TRAINER = {
   userId: 'U_MOCK_TRAINER_1',
   displayName: '測試教練A',
   role: 'trainer',
-  avatarEmoji: '🧚‍♀️'
+  avatarEmoji: '🧚‍♀️',
+  isAdmin: false,
+  capabilities: buildCapabilities('trainer', false, false)
+};
+
+const MOCK_REGULAR_STUDENT = {
+  userId: 'U_MOCK_STU_REGULAR',
+  displayName: '一般學生',
+  role: 'student',
+  avatarEmoji: '',
+  isAdmin: false,
+  capabilities: buildCapabilities('student', false, false)
+};
+
+const MOCK_ADMIN_STUDENT = {
+  userId: 'U_MOCK_STU_ADMIN',
+  displayName: '管理員學生',
+  role: 'student',
+  avatarEmoji: '',
+  isAdmin: true,
+  capabilities: buildCapabilities('student', true, false)
 };
 
 function buildMonthDates(year, month) {
@@ -423,5 +457,86 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     // 切換「僅已排定課程」分頁能正確切換顯示文字
     await page.click('#expTabBooked');
     await expect(page.locator('#exportTextarea')).toHaveValue(mockExportBookedOnly);
+  });
+
+  test('Case 5：一般非 Admin 學生介面純淨度（顯示排課管理但隱藏教練視角預覽按鈕）', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    const monthData = createBaseMonthData({ currentUser: MOCK_REGULAR_STUDENT });
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(monthData))
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    await page.goto('/index.html');
+    await expect(page.locator('#loading')).toBeHidden();
+    await expect(page.locator('#roleBadge')).toContainText('學生｜一般學生');
+
+    // 一般學生應可看到排課管理功能
+    await expect(page.locator('#studentControls')).toBeVisible();
+    await expect(page.locator('#studentBottomBar')).toBeVisible();
+    await expect(page.locator('#studentControls button[onclick="openSettingsModal()"]')).toBeVisible();
+    await expect(page.locator('#studentControls button[onclick="openImportModal()"]')).toBeVisible();
+    await expect(page.locator('#studentControls button[onclick="openExportModal()"]')).toBeVisible();
+
+    // 一般非 Admin 學生嚴禁看到右上角「教練視角預覽」切換按鈕
+    await expect(page.locator('#btnRolePreview')).toBeHidden();
+  });
+
+  test('Case 6：Admin 學生顯示「教練視角預覽」按鈕且可正常點擊切換預覽狀態', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    const monthData = createBaseMonthData({ currentUser: MOCK_ADMIN_STUDENT });
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(monthData))
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    await page.goto('/index.html');
+    await expect(page.locator('#loading')).toBeHidden();
+    await expect(page.locator('#roleBadge')).toContainText('學生｜管理員學生');
+
+    // Admin 學生應顯示右上角「教練視角預覽」按鈕
+    const previewBtn = page.locator('#btnRolePreview');
+    await expect(previewBtn).toBeVisible();
+    await expect(previewBtn).toContainText('教練視角');
+    await expect(page.locator('#studentControls')).toBeVisible();
+
+    // 點擊切換至教練預覽模式
+    await previewBtn.click();
+    await expect(page.locator('#roleBadge')).toContainText('教練預覽｜管理員學生');
+    await expect(previewBtn).toContainText('回學生編輯');
+    await expect(page.locator('#studentControls')).toBeHidden();
+    await expect(page.locator('#trainerControls')).toBeVisible();
+
+    // 再次點擊切回學生編輯模式
+    await previewBtn.click();
+    await expect(page.locator('#roleBadge')).toContainText('學生｜管理員學生');
+    await expect(previewBtn).toContainText('教練視角');
+    await expect(page.locator('#studentControls')).toBeVisible();
   });
 });

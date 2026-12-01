@@ -81,7 +81,7 @@ function buildGroupPortalCard(groupId) {
 
 function buildTestToolbarCard(groupId, currentRole, statusNote) {
   const roleLabel = currentRole === 'student' ? '目前身分：學生管理員' : '目前身分：真實教練';
-  const bodyText = statusNote || '可一鍵執行後端 15 項自動化沙盒測試，或快速切換帳號身分並自動清除快取。';
+  const bodyText = statusNote || '可一鍵執行後端 17 項自動化沙盒測試，或快速切換帳號身分並自動清除快取。';
   const liffId = getLiffId();
   const liffUrl = liffId
     ? `https://liff.line.me/${liffId}?groupId=${encodeURIComponent(groupId || '')}`
@@ -130,7 +130,7 @@ function buildTestToolbarCard(groupId, currentRole, statusNote) {
             height: 'sm',
             action: {
               type: 'postback',
-              label: '🚀 一鍵跑後端全測（15 項）',
+              label: '🚀 一鍵跑後端全測（17 項）',
               data: 'action=test_run_all'
             }
           },
