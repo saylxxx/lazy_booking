@@ -1,0 +1,12 @@
+{
+  "name": "lazy-booking-e2e-tests",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local Playwright UI automated tests for lazy_booking web frontend",
+  "scripts": {
+    "test:ui": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.0"
+  }
+}

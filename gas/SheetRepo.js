@@ -368,6 +368,15 @@ function getBotBasicId() {
   return String(PropertiesService.getScriptProperties().getProperty('BOT_BASIC_ID') || '').trim();
 }
 
+function getTestGroupId() {
+  return String(PropertiesService.getScriptProperties().getProperty('TEST_GROUP_ID') || '').trim();
+}
+
+function isTestGroup(groupId) {
+  const testGroupId = getTestGroupId();
+  return Boolean(groupId && testGroupId && String(groupId).trim() === testGroupId);
+}
+
 function computeSha256Hex(rawText) {
   const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(rawText || ''));
   return bytes.map(b => ((b < 0 ? b + 256 : b).toString(16).padStart(2, '0'))).join('');
@@ -523,8 +532,10 @@ function buildPersonalCalendarUrl(groupId, userId, view) {
   return `${execUrl}?token=${token}&groupId=${encodeURIComponent(groupId)}&view=${encodeURIComponent(view || 'calendar')}`;
 }
 
-function invalidateUserCache(groupId) {
-  CacheService.getScriptCache().remove(`users_${groupId}`);
+function invalidateUserCache(groupId, userId) {
+  const cache = CacheService.getScriptCache();
+  if (groupId) cache.remove(`users_${groupId}`);
+  if (groupId && userId) cache.remove(`user_${groupId}_${userId}`);
 }
 
 function invalidateConfigCache(groupId) {

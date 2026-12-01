@@ -79,6 +79,98 @@ function buildGroupPortalCard(groupId) {
   };
 }
 
+function buildTestToolbarCard(groupId, currentRole, statusNote) {
+  const roleLabel = currentRole === 'student' ? '目前身分：學生管理員' : '目前身分：真實教練';
+  const bodyText = statusNote || '可一鍵執行後端 15 項自動化沙盒測試，或快速切換帳號身分並自動清除快取。';
+  const liffId = getLiffId();
+  const liffUrl = liffId
+    ? `https://liff.line.me/${liffId}?groupId=${encodeURIComponent(groupId || '')}`
+    : (getWebAppExecUrl() ? `${getWebAppExecUrl()}?groupId=${encodeURIComponent(groupId || '')}` : 'https://liff.line.me/');
+
+  return {
+    type: 'flex',
+    altText: '測試群組專屬驗收工具列',
+    contents: {
+      type: 'bubble',
+      header: {
+        type: 'box',
+        layout: 'vertical',
+        backgroundColor: '#312E81',
+        paddingAll: '14px',
+        contents: [
+          { type: 'text', text: '🧪 開發測試工具列（僅測試群組生效）', weight: 'bold', color: '#FFFFFF', size: 'sm', wrap: true },
+          { type: 'text', text: safeFlexText(roleLabel, '目前身分：未知'), size: 'xs', color: '#C7D2FE', margin: 'xs' }
+        ]
+      },
+      body: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'xs',
+        paddingAll: '12px',
+        contents: [
+          {
+            type: 'text',
+            text: safeFlexText(bodyText, '測試工具列已就緒'),
+            size: 'xs',
+            color: '#475569',
+            wrap: true
+          }
+        ]
+      },
+      footer: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'sm',
+        paddingAll: '12px',
+        contents: [
+          {
+            type: 'button',
+            style: 'primary',
+            color: '#0F766E',
+            height: 'sm',
+            action: {
+              type: 'postback',
+              label: '🚀 一鍵跑後端全測（15 項）',
+              data: 'action=test_run_all'
+            }
+          },
+          {
+            type: 'button',
+            style: 'secondary',
+            height: 'sm',
+            action: {
+              type: 'postback',
+              label: '🔄 切換為真實教練（自動清快取）',
+              data: 'action=test_switch_role&role=trainer'
+            }
+          },
+          {
+            type: 'button',
+            style: 'secondary',
+            height: 'sm',
+            action: {
+              type: 'postback',
+              label: '👑 還原為學生管理員（自動清快取）',
+              data: 'action=test_switch_role&role=student'
+            }
+          },
+          {
+            type: 'button',
+            style: 'primary',
+            color: '#0369A1',
+            height: 'sm',
+            action: {
+              type: 'uri',
+              label: '📅 開啟排課月曆（LIFF）',
+              uri: liffUrl
+            }
+          }
+        ]
+      }
+    }
+  };
+}
+
 function buildGroupSelectorCard(groups) {
   const list = Array.isArray(groups) ? groups.slice(0, 10) : [];
   const buttons = list.length > 0

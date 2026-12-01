@@ -2,6 +2,8 @@
 // 4. LINE 事件路由：群組與 1 對 1 私訊雙軌分流（方案 A）
 // ==========================================
 const GROUP_TRIGGER_KEYWORDS = ['管理', '選單', '課表', '預約', '扣課', '設定', 'menu'];
+const TEST_DUMMY_STUDENT_ID = '__TEST_DUMMY_STUDENT__';
+const TEST_DUMMY_STUDENT_NAME = '測試學生替身';
 
 function handleEvent(event) {
   const source = (event && event.source) || {};
@@ -71,14 +73,89 @@ function resolveGroupPostbackReply() {
 }
 
 function handleGroupTextMessage(groupId, event) {
-  const replies = resolveGroupTextReply(groupId, event.message.text);
+  const rawText = (event && event.message && event.message.text) || '';
+  const normalized = String(rawText).trim().toLowerCase();
+
+  // 僅限測試群組生效的 /test 開發工具列（非測試群組完全靜默忽略）
+  if (normalized === '/test') {
+    if (event && event.source && event.source.type === 'group' && isTestGroup(groupId)) {
+      const userId = event.source.userId || '';
+      const user = userId ? ensureUserRegistered(groupId, userId) : null;
+      const role = (user && user.role) ? user.role : 'trainer';
+      if (event.replyToken) {
+        replyMessages(event.replyToken, [buildTestToolbarCard(groupId, role)], groupId);
+      }
+    }
+    return;
+  }
+
+  const replies = resolveGroupTextReply(groupId, rawText);
   if (replies.length > 0 && event.replyToken) {
     replyMessages(event.replyToken, replies, groupId);
   }
 }
 
+function handleTestPostback(groupId, event, replyFallbackId) {
+  if (!isTestGroup(groupId)) return;
+  const fallbackTo = replyFallbackId || groupId;
+  const params = parseQueryString((event && event.postback && event.postback.data) || '');
+  const action = params.action;
+  const userId = (event && event.source && event.source.userId) || '';
+
+  if (action === 'test_run_all') {
+    const report = runSelfTests();
+    const text = safeFlexText(report && report.summaryText ? report.summaryText : '測試完成', '測試完成').slice(0, 4500);
+    replyMessages(event.replyToken, [{ type: 'text', text: text }], fallbackTo);
+    return;
+  }
+
+  if (action === 'test_switch_role') {
+    if (!userId || !isTestGroup(groupId)) return;
+    const targetRole = params.role === 'student' ? 'student' : 'trainer';
+    const existing = getUser(groupId, userId);
+    const displayName = (existing && existing.displayName) ? existing.displayName : fetchGroupMemberName(groupId, userId);
+    let statusNote = '';
+
+    if (targetRole === 'trainer') {
+      // 1. 將操作者切換為真實教練
+      upsertUser(groupId, userId, displayName, 'trainer', 'active', true);
+
+      // 2. 僅在 TEST_GROUP_ID 檢查是否已有其他 active 學生；若無則自動建立／啟用虛擬學生替身
+      const activeUsers = getActiveGroupUsers(groupId);
+      const hasOtherActiveStudent = activeUsers.some(u => u.role === 'student' && u.userId !== userId);
+      if (!hasOtherActiveStudent) {
+        upsertUser(groupId, TEST_DUMMY_STUDENT_ID, TEST_DUMMY_STUDENT_NAME, 'student', 'active', true);
+        statusNote = '✅ 已切換為「真實教練」（已自動啟用測試學生替身並清除快取），請直接點下方按鈕開啟 LIFF 實測！';
+      } else {
+        statusNote = '✅ 已切換為「真實教練」並清除快取，請直接點下方按鈕開啟 LIFF 實測！';
+      }
+    } else {
+      // 還原為學生管理員：不進行「尚未設定學生管理員」檢查，先停用虛擬學生替身再還原操作者角色
+      if (getUser(groupId, TEST_DUMMY_STUDENT_ID)) {
+        markUserLeft(groupId, TEST_DUMMY_STUDENT_ID);
+      }
+      upsertUser(groupId, userId, displayName, 'student', 'active', true);
+      statusNote = '✅ 已還原為「學生管理員」（已停用測試學生替身並清除快取），隨時可開啟 LIFF 管理課表！';
+    }
+
+    invalidateUserCache(groupId, userId);
+    invalidateUserCache(groupId, TEST_DUMMY_STUDENT_ID);
+    invalidateGroupCache(groupId);
+    const todayYm = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+    invalidateMonthCache(groupId, todayYm, { includeAdjacent: true });
+
+    replyMessages(event.replyToken, [buildTestToolbarCard(groupId, targetRole, statusNote)], fallbackTo);
+  }
+}
+
 function handleGroupPostback(groupId, event) {
   if (!event.replyToken) return;
+  const params = parseQueryString((event.postback && event.postback.data) || '');
+  if (params.action === 'test_run_all' || params.action === 'test_switch_role') {
+    if (!isTestGroup(groupId)) return;
+    handleTestPostback(groupId, event, groupId);
+    return;
+  }
   replyMessages(event.replyToken, resolveGroupPostbackReply(), groupId);
 }
 
@@ -238,13 +315,21 @@ function handlePostback(groupId, event, replyFallbackId) {
   const action = params.action;
   const cache = CacheService.getScriptCache();
 
+  if (action === 'test_run_all' || action === 'test_switch_role') {
+    if (!isTestGroup(groupId)) return;
+    handleTestPostback(groupId, event, fallbackTo);
+    return;
+  }
+
   if (action === 'claim_role') {
     const targetRole = params.role;
     const name = fetchGroupMemberName(groupId, userId);
     const existingStudent = getGroupStudent(groupId);
 
     if (targetRole === 'student') {
-      if (existingStudent && existingStudent.userId !== userId) {
+      if (isTestGroup(groupId) && existingStudent && existingStudent.userId === TEST_DUMMY_STUDENT_ID) {
+        markUserLeft(groupId, TEST_DUMMY_STUDENT_ID);
+      } else if (existingStudent && existingStudent.userId !== userId) {
         replyMessages(event.replyToken, [{ type: 'text', text: `⚠️ 學生已由「${existingStudent.displayName}」綁定` }], fallbackTo);
         return;
       }

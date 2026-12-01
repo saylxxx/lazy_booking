@@ -30,6 +30,10 @@ node_modules/
 npm-debug.log*
 yarn-error.log*
 .npm/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
 
 # ==========================================
 # 5. Windows / macOS 系統與編輯器暫存

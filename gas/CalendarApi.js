@@ -492,7 +492,9 @@ function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, 
   if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
     const user = requireActiveGroupMember(groupId, userId);
-    if (user.role !== 'student') throw new Error('僅限學生管理員可修改開放與禁排時段');
+    if (user.role !== 'student') {
+      return { ok: false, errorCode: 'FORBIDDEN', message: '僅限學生管理員可修改開放與禁排時段' };
+    }
 
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
     const data = sheet.getDataRange().getValues();
@@ -701,7 +703,9 @@ function apiSaveScheduleSettings(groupId, userId, startHour, endHour, defaultWee
   if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
     const user = requireActiveGroupMember(groupId, userId);
-    if (user.role !== 'student') throw new Error('僅限學生管理員可修改排課設定');
+    if (user.role !== 'student') {
+      return { ok: false, errorCode: 'FORBIDDEN', message: '僅限學生管理員可修改排課設定' };
+    }
 
     const sH = Math.max(0, Math.min(23, Number(startHour)));
     const eH = Math.max(sH, Math.min(23, Number(endHour)));
@@ -1233,7 +1237,9 @@ function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRu
   if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
   try {
     const user = requireActiveGroupMember(groupId, userId);
-    if (user.role !== 'student') throw new Error('僅限學生管理員可執行課表匯入');
+    if (user.role !== 'student') {
+      return { ok: false, errorCode: 'FORBIDDEN', message: '僅限學生管理員可執行課表匯入' };
+    }
 
     const text = String(rawText || '').trim();
     if (!text) throw new Error('請貼上要匯入的課表文字');
