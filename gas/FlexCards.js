@@ -786,7 +786,8 @@ function buildHubCard(groupId, userId, status) {
 }
 
 // 今日下課專項選擇扣課卡片（完整列出所有非通用池專項，綁定 schedule_id 防重複）
-function buildTodayDeductPickerCard(groupId, scheduleId) {
+function buildTodayDeductPickerCard(groupId, scheduleId, caps) {
+  const effectiveCaps = caps || { canManageLedger: true, canExportSchedule: true };
   const courses = getActiveCourses(groupId).filter(c => !c.isPool);
   const balances = getBalances(groupId);
   const poolCourse = getPoolCourseName(groupId);
@@ -858,7 +859,7 @@ function buildTodayDeductPickerCard(groupId, scheduleId) {
         paddingAll: '12px',
         contents: courseRows
       },
-      footer: buildSubPanelNav('adjust')
+      footer: buildSubPanelNav('adjust', effectiveCaps)
     }
   };
 }
@@ -893,7 +894,8 @@ function buildDirectCalendarLinkCard(displayName, calUrl) {
   };
 }
 
-function buildStatusSubPanel(groupId, status) {
+function buildStatusSubPanel(groupId, status, caps) {
+  const effectiveCaps = caps || { canManageLedger: true, canExportSchedule: true };
   const courses = getActiveCourses(groupId);
   const balances = getBalances(groupId);
 
@@ -940,12 +942,13 @@ function buildStatusSubPanel(groupId, status) {
         paddingAll: '14px',
         contents: rows
       },
-      footer: buildSubPanelNav('status')
+      footer: buildSubPanelNav('status', effectiveCaps)
     }
   };
 }
 
-function buildAdjustSubPanel(groupId, status) {
+function buildAdjustSubPanel(groupId, status, caps) {
+  const effectiveCaps = caps || { canManageLedger: true, canExportSchedule: true };
   const courses = getActiveCourses(groupId);
   const balances = getBalances(groupId);
 
@@ -1026,13 +1029,13 @@ function buildAdjustSubPanel(groupId, status) {
         paddingAll: '12px',
         contents: courseRows
       },
-      footer: buildSubPanelNav('adjust')
+      footer: buildSubPanelNav('adjust', effectiveCaps)
     }
   };
 }
 
 function buildSettingsSubPanel(status, caps) {
-  const effectiveCaps = caps || { canManageLedger: false, canResetGroupData: false, canExportSchedule: true };
+  const effectiveCaps = caps || { canManageLedger: false, canResetGroupData: false, canExportSchedule: false };
   const headerContents = [
     { type: 'text', text: '⚙️ 系統設定', weight: 'bold', color: '#FFFFFF', size: 'md' }
   ];
@@ -1048,7 +1051,7 @@ function buildSettingsSubPanel(status, caps) {
         { type: 'text', text: safeFlexText(status.text, '-'), size: 'xs', color: '#FDE68A', wrap: true, flex: 4 }
       ]
     };
-    if (status.type === 'confirm_reset') {
+    if (status.type === 'confirm_reset' && effectiveCaps.canResetGroupData) {
       statusRow.contents.push({ type: 'button', style: 'primary', color: '#DC2626', height: 'sm', flex: 2, action: { type: 'postback', label: '確定', data: 'action=reset_confirm' } });
     }
     headerContents.push(statusRow);
@@ -1065,24 +1068,15 @@ function buildSettingsSubPanel(status, caps) {
         { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '歷史明細', data: 'action=history' } }
       ]
     });
-    const secondRow = [
-      { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '一鍵測試', data: 'action=demo_seed' } }
-    ];
-    if (effectiveCaps.canResetGroupData) {
-      secondRow.push({ type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '一鍵清空', data: 'action=reset_ask' } });
-    }
-    bodyRows.push({
-      type: 'box',
-      layout: 'horizontal',
-      spacing: 'sm',
-      contents: secondRow
-    });
-  } else if (effectiveCaps.canResetGroupData) {
+  }
+
+  if (effectiveCaps.canResetGroupData) {
     bodyRows.push({
       type: 'button',
-      style: 'secondary',
+      style: 'primary',
+      color: '#DC2626',
       height: 'sm',
-      action: { type: 'postback', label: '一鍵清空', data: 'action=reset_ask' }
+      action: { type: 'postback', label: '⚠️ 一鍵清空', data: 'action=reset_ask' }
     });
   }
 
@@ -1091,8 +1085,8 @@ function buildSettingsSubPanel(status, caps) {
     layout: 'horizontal',
     spacing: 'sm',
     contents: [
-      { type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '🔀 切換群組', data: 'action=select_group_prompt' } },
-      { type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '🏠 主選單', data: 'action=panel_hub' } }
+      { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '🔀 切換群組', data: 'action=select_group_prompt' } },
+      { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '🏠 主選單', data: 'action=panel_hub' } }
     ]
   });
 
@@ -1121,14 +1115,26 @@ function buildSettingsSubPanel(status, caps) {
 }
 
 function buildSubPanelNav(currentTab, caps) {
-  const showLedger = caps ? Boolean(caps.canManageLedger) : true;
+  const effectiveCaps = caps || { canManageLedger: false, canExportSchedule: false, canResetGroupData: false };
+  const showLedger = Boolean(effectiveCaps.canManageLedger);
+  const showSchedule = Boolean(effectiveCaps.canExportSchedule);
+  const showSettings = Boolean(showLedger || showSchedule || effectiveCaps.canResetGroupData);
   const buttons = [];
-  if (showLedger && currentTab !== 'status') buttons.push({ type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '堂數', data: 'action=sub_status' } });
-  buttons.push({ type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '排課', data: 'action=sub_schedule_overview' } });
-  if (showLedger && currentTab !== 'adjust') buttons.push({ type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '增減', data: 'action=sub_adjust' } });
-  if (currentTab !== 'settings') buttons.push({ type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '設定', data: 'action=sub_settings' } });
-  if (buttons.length < 2) {
-    buttons.push({ type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '主選單', data: 'action=panel_hub' } });
+
+  if (showLedger && currentTab !== 'status') {
+    buttons.push({ type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '堂數', data: 'action=sub_status' } });
+  }
+  if (showSchedule) {
+    buttons.push({ type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '排課', data: 'action=sub_schedule_overview' } });
+  }
+  if (showLedger && currentTab !== 'adjust') {
+    buttons.push({ type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '增減', data: 'action=sub_adjust' } });
+  }
+  if (showSettings && currentTab !== 'settings') {
+    buttons.push({ type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '設定', data: 'action=sub_settings' } });
+  }
+  if (buttons.length === 0 || (buttons.length < 2 && currentTab !== 'settings')) {
+    buttons.push({ type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '主選單', data: 'action=panel_hub' } });
   }
 
   return {

@@ -469,7 +469,7 @@ function handlePostback(groupId, event, replyFallbackId) {
       replyMessages(event.replyToken, [{ type: 'text', text: '🔒 查詢堂數僅限學生操作' }], fallbackTo);
       return;
     }
-    replyMessages(event.replyToken, [buildStatusSubPanel(groupId, null)], fallbackTo);
+    replyMessages(event.replyToken, [buildStatusSubPanel(groupId, null, caps)], fallbackTo);
     return;
   }
   if (action === 'sub_schedule_overview') {
@@ -496,7 +496,7 @@ function handlePostback(groupId, event, replyFallbackId) {
       replyMessages(event.replyToken, [{ type: 'text', text: '🔒 今日扣課僅限學生操作' }], fallbackTo);
       return;
     }
-    replyMessages(event.replyToken, [buildTodayDeductPickerCard(groupId, params.sched_id || '')], fallbackTo);
+    replyMessages(event.replyToken, [buildTodayDeductPickerCard(groupId, params.sched_id || '', caps)], fallbackTo);
     return;
   }
   if (action === 'sub_adjust') {
@@ -504,11 +504,11 @@ function handlePostback(groupId, event, replyFallbackId) {
       replyMessages(event.replyToken, [{ type: 'text', text: '🔒 增減堂數僅限學生操作' }], fallbackTo);
       return;
     }
-    replyMessages(event.replyToken, [buildAdjustSubPanel(groupId, null)], fallbackTo);
+    replyMessages(event.replyToken, [buildAdjustSubPanel(groupId, null, caps)], fallbackTo);
     return;
   }
   if (action === 'sub_settings') {
-    if (!caps.canManageLedger && !caps.canExportSchedule) {
+    if (!caps.canManageLedger && !caps.canExportSchedule && !caps.canResetGroupData) {
       replyMessages(event.replyToken, [buildHubCard(groupId, userId, null)], fallbackTo);
       return;
     }
@@ -561,21 +561,6 @@ function handlePostback(groupId, event, replyFallbackId) {
     }
     cache.put(`add_course_${groupId}_${userId}`, '1', 300);
     replyMessages(event.replyToken, [{ type: 'text', text: '✏️ 請直接輸入新專項名稱（例如：HYROX），或輸入「取消」：' }], fallbackTo);
-    return;
-  }
-  if (action === 'demo_seed') {
-    if (!caps.canManageLedger) {
-      replyMessages(event.replyToken, [{ type: 'text', text: '🔒 一鍵測試僅限學生操作' }], fallbackTo);
-      return;
-    }
-    const initTx = generateTxId();
-    appendLedgerRow(initTx, groupId, user, 'INIT', '重訓', 10, '一鍵測試開帳', '', '', event.webhookEventId);
-    appendLedgerRow(initTx, groupId, user, 'INIT', '放鬆', 4, '一鍵測試開帳', '', '', event.webhookEventId);
-    appendLedgerRow(initTx, groupId, user, 'INIT', '拳擊', 6, '一鍵測試開帳', '', '', event.webhookEventId);
-    appendLedgerRow(initTx, groupId, user, 'INIT', '未分配', 12, '一鍵測試開帳', '', '', event.webhookEventId);
-    const consumeTx = generateTxId();
-    appendLedgerRow(consumeTx, groupId, user, 'CONSUME', '重訓', -1, '一鍵測試模擬扣課', '', '', event.webhookEventId);
-    replyMessages(event.replyToken, [buildStatusSubPanel(groupId, { text: '🧪 已灌入測試資料' })], fallbackTo);
     return;
   }
   if (action === 'reset_ask') {
@@ -646,7 +631,7 @@ function handleTextMessage(groupId, event, replyFallbackId) {
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.COURSES);
     sheet.appendRow([groupId, cleanName, false, 3, true]);
     invalidateGroupCache(groupId);
-    replyMessages(event.replyToken, [buildAdjustSubPanel(groupId, { text: `✨ 已新增【${cleanName}】` })], fallbackTo);
+    replyMessages(event.replyToken, [buildAdjustSubPanel(groupId, { text: `✨ 已新增【${cleanName}】` }, curCaps)], fallbackTo);
     return;
   }
 
@@ -686,7 +671,7 @@ function handleTextMessage(groupId, event, replyFallbackId) {
         labels.push(`${p.courseName} ${p.delta > 0 ? '+' + p.delta : p.delta}`);
       });
       replyMessages(event.replyToken, [
-        buildAdjustSubPanel(groupId, { text: `✅ ${curUser.displayName}：${labels.join('、')}`, voidTxId: txId })
+        buildAdjustSubPanel(groupId, { text: `✅ ${curUser.displayName}：${labels.join('、')}`, voidTxId: txId }, curCaps)
       ], fallbackTo);
       return;
     }
@@ -714,21 +699,21 @@ function handleDeltaAction(groupId, user, courseName, val, force, usePool, sched
   const courses = getActiveCourses(groupId);
   const targetCourse = courses.find(c => c.courseName === courseName);
   if (!targetCourse) {
-    replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: `⚠️ 找不到專項：${courseName}` })], fallbackTo);
+    replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: `⚠️ 找不到專項：${courseName}` }, caps)], fallbackTo);
     return;
   }
 
   if (val > 0) {
     const txId = generateTxId();
     appendLedgerRow(txId, groupId, user, 'PURCHASE', courseName, 1, '面板 +1', '', '', webhookEventId);
-    replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: `✅ ${user.displayName}：${courseName} +1`, voidTxId: txId })], fallbackTo);
+    replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: `✅ ${user.displayName}：${courseName} +1`, voidTxId: txId }, caps)], fallbackTo);
     return;
   }
 
   if (scheduleId) {
     const existingDeductTx = getScheduleDeductedTx(groupId, scheduleId);
     if (existingDeductTx) {
-      replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: 'ℹ️ 此堂排課已完成扣款，無需重複操作', voidTxId: existingDeductTx })], fallbackTo);
+      replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: 'ℹ️ 此堂排課已完成扣款，無需重複操作', voidTxId: existingDeductTx }, caps)], fallbackTo);
       return;
     }
   }
@@ -745,21 +730,21 @@ function handleDeltaAction(groupId, user, courseName, val, force, usePool, sched
       appendLedgerRow(txId, groupId, user, 'TRANSFER', courseName, 1, `由${poolCourse}代扣`, '', scheduleId, webhookEventId);
       appendLedgerRow(txId, groupId, user, 'CONSUME', courseName, -1, `面板 -1 (由${poolCourse}代扣)`, '', scheduleId, webhookEventId);
       if (scheduleId) markScheduleDeducted(groupId, scheduleId, txId);
-      replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: `✅ ${user.displayName}：${courseName} -1 (代扣)`, voidTxId: txId })], fallbackTo);
+      replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: `✅ ${user.displayName}：${courseName} -1 (代扣)`, voidTxId: txId }, caps)], fallbackTo);
       return;
     }
     if (!targetCourse.isPool && poolCourse && poolBal > 0) {
-      replyMessages(replyToken, [buildAdjustSubPanel(groupId, { type: 'confirm_pool', text: `💡 ${courseName} 為 0，改由「${poolCourse}」扣？`, course: courseName, scheduleId })], fallbackTo);
+      replyMessages(replyToken, [buildAdjustSubPanel(groupId, { type: 'confirm_pool', text: `💡 ${courseName} 為 0，改由「${poolCourse}」扣？`, course: courseName, scheduleId }, caps)], fallbackTo);
       return;
     }
-    replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: `⚠️「${courseName}」餘額為 0` })], fallbackTo);
+    replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: `⚠️「${courseName}」餘額為 0` }, caps)], fallbackTo);
     return;
   }
 
   if (!force && !targetCourse.isPool) {
     const recent = findRecentConsume(groupId, courseName, 3);
     if (recent) {
-      replyMessages(replyToken, [buildAdjustSubPanel(groupId, { type: 'confirm_double', text: `⚠️ 3分鐘內已扣過 ${courseName}，再扣？`, course: courseName, scheduleId })], fallbackTo);
+      replyMessages(replyToken, [buildAdjustSubPanel(groupId, { type: 'confirm_double', text: `⚠️ 3分鐘內已扣過 ${courseName}，再扣？`, course: courseName, scheduleId }, caps)], fallbackTo);
       return;
     }
   }
@@ -768,7 +753,7 @@ function handleDeltaAction(groupId, user, courseName, val, force, usePool, sched
   const txType = targetCourse.isPool ? 'ADJUST' : 'CONSUME';
   appendLedgerRow(txId, groupId, user, txType, courseName, -1, scheduleId ? '今日課表扣課 -1' : '面板 -1', '', scheduleId, webhookEventId);
   if (scheduleId) markScheduleDeducted(groupId, scheduleId, txId);
-  replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: `✅ ${user.displayName}：${courseName} -1`, voidTxId: txId })], fallbackTo);
+  replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: `✅ ${user.displayName}：${courseName} -1`, voidTxId: txId }, caps)], fallbackTo);
 }
 
 function handleVoidAction(groupId, user, targetTxId, webhookEventId, replyToken, replyFallbackId) {
@@ -796,7 +781,7 @@ function handleVoidAction(groupId, user, targetTxId, webhookEventId, replyToken,
   }
 
   if (targetRows.length === 0 || alreadyVoided) {
-    replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: 'ℹ️ 該筆紀錄已撤銷' })], fallbackTo);
+    replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: 'ℹ️ 該筆紀錄已撤銷' }, caps)], fallbackTo);
     return;
   }
 
@@ -812,5 +797,5 @@ function handleVoidAction(groupId, user, targetTxId, webhookEventId, replyToken,
   });
 
   clearScheduleDeductedByTx(groupId, targetTxId);
-  replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: `↩️ ${user.displayName} 已撤銷` })], fallbackTo);
+  replyMessages(replyToken, [buildAdjustSubPanel(groupId, { text: `↩️ ${user.displayName} 已撤銷` }, caps)], fallbackTo);
 }

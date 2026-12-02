@@ -631,6 +631,24 @@ function runSelfTests() {
           cSysAdmin.canResetGroupData === true,
           '20. System Admin（測試群組）10 項能力不符規格'
         );
+
+        // 驗證設定子面板與導覽列依 capabilities 嚴格過濾且已全面淘汰 demo_seed 與 style: 'link'
+        const stuSettingsJson = JSON.stringify(buildSettingsSubPanel(null, cStudent));
+        assert(stuSettingsJson.indexOf('demo_seed') === -1, '20. 設定面板不可殘留 demo_seed 按鈕');
+        assert(stuSettingsJson.indexOf('reset_ask') === -1, '20. 非系統管理員不可看到一鍵清空按鈕');
+        assert(stuSettingsJson.indexOf('"style":"link"') === -1, '20. 設定面板不可使用 style: link');
+
+        const adminSettingsJson = JSON.stringify(buildSettingsSubPanel(null, cSysAdmin));
+        assert(adminSettingsJson.indexOf('demo_seed') === -1, '20. 系統管理員設定面板亦不可殘留 demo_seed');
+        assert(adminSettingsJson.indexOf('reset_ask') !== -1, '20. 系統管理員設定面板應顯示一鍵清空按鈕');
+        assert(adminSettingsJson.indexOf('"style":"link"') === -1, '20. 系統管理員設定面板不可使用 style: link');
+
+        const trainerNavJson = JSON.stringify(buildSubPanelNav('settings', cTrainer));
+        assert(trainerNavJson.indexOf('sub_status') === -1 && trainerNavJson.indexOf('sub_adjust') === -1, '20. 教練導覽列不可顯示堂數與增減按鈕');
+        assert(trainerNavJson.indexOf('"style":"link"') === -1, '20. 子面板導覽列不可使用 style: link');
+
+        const pendingNavJson = JSON.stringify(buildSubPanelNav('status', cPending));
+        assert(pendingNavJson.indexOf('sub_status') === -1 && pendingNavJson.indexOf('sub_adjust') === -1 && pendingNavJson.indexOf('sub_schedule_overview') === -1 && pendingNavJson.indexOf('sub_settings') === -1, '20. pending 導覽列不可顯示任何課表或帳務按鈕');
       });
 
       // 測試 21：多學生共存測試（同群可指派 2 位 student 與 2 位 trainer）
