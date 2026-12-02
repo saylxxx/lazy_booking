@@ -1153,7 +1153,7 @@ function openCoachManageModal(slot) {
   act.innerHTML = `
     <button id="btnCoachResched" class="btn-warn" onclick="startRescheduleMode('${slot.date}', ${slot.hour})">🔄 改期（換到其他綠色空檔）</button>
     <button id="btnCoachCancel" class="btn-danger" onclick="execCancelOrReschedule('${slot.date}', ${slot.hour}, null, null, this)">❌ 取消此時段（釋出額度）</button>
-    <button class="btn-cancel" onclick="closeModalById('coachModalBg')">關閉</button>
+    <button class="btn-cancel" onclick="closeModalById('coachModalBg')">↩️ 關閉</button>
   `;
   document.getElementById('coachModalBg').style.display = 'flex';
 }
@@ -1817,7 +1817,7 @@ async function openMembersModal() {
   if (syncBtn) syncBtn.style.display = caps.canSyncGroupInfo ? 'inline-block' : 'none';
   if (saveBtn) {
     saveBtn.disabled = true;
-    saveBtn.textContent = '載入中...';
+    saveBtn.textContent = '⏳ 載入中...';
   }
   if (listEl) listEl.innerHTML = `<div class="ov-empty">⏳ 正在載入成員清單...</div>`;
   if (modalBg) modalBg.style.display = 'flex';
@@ -1842,7 +1842,7 @@ async function openMembersModal() {
     renderMembersList(state.membersSnapshot);
     if (saveBtn) {
       saveBtn.disabled = false;
-      saveBtn.textContent = '儲存變更';
+      saveBtn.textContent = '✅ 儲存變更';
     }
   } catch (err) {
     if (err && err.message === 'AUTH_REDIRECT') return;
@@ -1851,7 +1851,7 @@ async function openMembersModal() {
     }
     if (saveBtn) {
       saveBtn.disabled = true;
-      saveBtn.textContent = '儲存變更';
+      saveBtn.textContent = '✅ 儲存變更';
     }
   } finally {
     state.membersLoading = false;
@@ -1865,7 +1865,7 @@ async function syncGroupNameFromModal() {
   state.inFlight = true;
   if (syncBtn) {
     syncBtn.disabled = true;
-    syncBtn.textContent = '同步中...';
+    syncBtn.textContent = '⏳ 同步中...';
   }
   try {
     const res = await callGasApi('apiSyncGroupName', {}, true);
@@ -1931,13 +1931,13 @@ async function saveGroupMembers() {
   }
 
   const saveBtn = document.getElementById('btnSaveMembers');
-  const origText = saveBtn ? saveBtn.textContent : '儲存變更';
+  const origText = saveBtn ? saveBtn.textContent : '✅ 儲存變更';
   state.membersSaving = true;
   state.activeWrites++;
   updateSyncBar();
   if (saveBtn) {
     saveBtn.disabled = true;
-    saveBtn.textContent = '儲存中...';
+    saveBtn.textContent = '⏳ 儲存中...';
   }
 
   try {

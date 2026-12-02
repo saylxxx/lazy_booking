@@ -787,11 +787,11 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await page.selectOption('.member-role-select[data-user-id="U_MOCK_NEW_COACH"]', 'trainer');
     await page.check('.member-admin-checkbox[data-user-id="U_MOCK_NEW_COACH"]');
 
-    // 點擊儲存變更 -> 按鈕立即鎖定防連點並顯示「儲存中...」
+    // 點擊儲存變更 -> 按鈕立即鎖定防連點並顯示「⏳ 儲存中...」
     const saveBtn = page.locator('#btnSaveMembers');
     await saveBtn.click();
     await expect(saveBtn).toBeDisabled();
-    await expect(saveBtn).toHaveText('儲存中...');
+    await expect(saveBtn).toContainText('儲存中...');
 
     // 儲存完成後顯示 Toast 並自動刷新為學生排課介面
     await expect(page.locator('#membersModalBg')).toBeHidden({ timeout: 4000 });

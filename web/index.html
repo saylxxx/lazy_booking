@@ -30,7 +30,7 @@
     </div>
     <div id="topbarTabs" class="tabs">
       <button id="tabOverview" class="tab-btn" onclick="switchTab('overview')">📋 排課清單</button>
-      <button id="tabCalendar" class="tab-btn active" onclick="switchTab('calendar')">🗓️ 月曆視圖</button>
+      <button id="tabCalendar" class="tab-btn active" onclick="switchTab('calendar')">📅 月曆視圖</button>
     </div>
     <div id="topbarMonthNav" class="month-nav">
       <button id="btnPrevMonth" onclick="shiftMonth(-1)">◀ 上月</button>
@@ -81,7 +81,7 @@
       <button onclick="adjDailyMax(1)">+</button>
     </div>
     <div class="btn-row">
-      <button class="btn-sm accent" onclick="openExportModal()">📋 匯出</button>
+      <button class="btn-sm accent" onclick="openExportModal()">📤 匯出</button>
       <button class="btn-sm accent" onclick="openImportModal()">📥 匯入</button>
       <button class="btn-sm" onclick="openSettingsModal()">⚙️ 設定</button>
     </div>
@@ -93,14 +93,14 @@
     <div class="trainer-hint">點一下「🟢 待認領」直接預約</div>
     <div class="btn-row">
       <button class="btn-sm teal" onclick="openMyEmojiModal()">🎨 我的符號</button>
-      <button class="btn-sm accent" onclick="openExportModal()">📋 匯出文字</button>
+      <button class="btn-sm accent" onclick="openExportModal()">📤 匯出文字</button>
     </div>
   </div>
 
   <!-- 改期模式橫幅 -->
   <div id="rescheduleBanner" class="banner">
     <span id="rescheduleText">🔄 改期中：請點選另一個「🟢 待認領」時段</span>
-    <button onclick="cancelRescheduleMode()">取消</button>
+    <button onclick="cancelRescheduleMode()">↩️ 取消</button>
   </div>
 
   <!-- 分頁 1：排課清單 -->
@@ -135,7 +135,7 @@
       </div>
       <div id="daySlotList" class="slot-list"></div>
       <div class="modal-actions">
-        <button class="btn-primary" onclick="closeModalById('dayModalBg')">完成</button>
+        <button class="btn-primary" onclick="closeModalById('dayModalBg')">✅ 完成</button>
       </div>
     </div>
   </div>
@@ -171,7 +171,7 @@
       </div>
       <div class="modal-actions">
         <button id="btnSaveMyEmoji" class="btn-primary" onclick="submitMyEmoji()">✅ 儲存我的符號</button>
-        <button class="btn-cancel" onclick="closeModalById('myEmojiModalBg')">關閉</button>
+        <button class="btn-cancel" onclick="closeModalById('myEmojiModalBg')">↩️ 關閉</button>
       </div>
     </div>
   </div>
@@ -200,8 +200,8 @@
       <div class="section-divider">教練代表符號列表：</div>
       <div id="trainerEmojiList"></div>
       <div class="modal-actions modal-actions-top">
-        <button id="btnSubmitSettings" class="btn-primary" onclick="submitSettings()">儲存設定</button>
-        <button class="btn-cancel" onclick="closeModalById('settingsModalBg')">關閉</button>
+        <button id="btnSubmitSettings" class="btn-primary" onclick="submitSettings()">✅ 儲存設定</button>
+        <button class="btn-cancel" onclick="closeModalById('settingsModalBg')">↩️ 關閉</button>
       </div>
     </div>
   </div>
@@ -209,7 +209,7 @@
   <!-- 雙模式純文字匯出視窗 -->
   <div id="exportModalBg" class="modal-bg" onclick="closeModals(event)">
     <div class="modal" onclick="event.stopPropagation()">
-      <h3>📋 複製純文字課表</h3>
+      <h3>📤 複製純文字課表</h3>
       <div class="seg-tabs">
         <button id="expTabOpen" class="seg-btn active" onclick="switchExportMode('withOpen')">🟢 含待認領空檔（編輯用）</button>
         <button id="expTabBooked" class="seg-btn" onclick="switchExportMode('bookedOnly')">✅ 僅已排定課程（純淨版）</button>
@@ -218,7 +218,7 @@
       <textarea id="exportTextarea" class="io-box" readonly></textarea>
       <div class="modal-actions">
         <button id="btnCopyExport" class="btn-primary" onclick="copyExportText()">📄 一鍵複製此版本文字</button>
-        <button class="btn-cancel" onclick="closeModalById('exportModalBg')">關閉</button>
+        <button class="btn-cancel" onclick="closeModalById('exportModalBg')">↩️ 關閉</button>
       </div>
     </div>
   </div>
@@ -235,7 +235,7 @@
       <div class="modal-actions">
         <button id="btnImportDryRun" class="btn-secondary" onclick="runImportText(true)">🔍 1. 先檢查有無衝突</button>
         <button id="btnImportCommit" class="btn-primary" onclick="runImportText(false)">✅ 2. 確認無衝突並匯入</button>
-        <button class="btn-cancel" onclick="closeModalById('importModalBg')">關閉</button>
+        <button class="btn-cancel" onclick="closeModalById('importModalBg')">↩️ 關閉</button>
       </div>
     </div>
   </div>
@@ -249,15 +249,15 @@
           <span class="members-group-label">目前群組</span>
           <strong id="membersGroupName" class="members-group-name">載入中...</strong>
         </div>
-        <button id="btnSyncGroupName" class="btn-sm accent" onclick="syncGroupNameFromModal()">🔄 同步名稱</button>
+        <button id="btnSyncGroupName" class="btn-sm accent" onclick="syncGroupNameFromModal()">🔄 同步</button>
       </div>
       <p>批次設定成員功能角色與群組管理員權限（靜默儲存，不會推播訊息打擾群組）：</p>
       <div id="membersList" class="members-list">
         <div class="ov-empty">載入成員清單中...</div>
       </div>
       <div class="modal-actions members-modal-footer">
-        <button id="btnSaveMembers" class="btn-primary" onclick="saveGroupMembers()">儲存變更</button>
-        <button class="btn-cancel" onclick="closeModalById('membersModalBg')">關閉</button>
+        <button id="btnSaveMembers" class="btn-primary" onclick="saveGroupMembers()">✅ 儲存變更</button>
+        <button class="btn-cancel" onclick="closeModalById('membersModalBg')">↩️ 關閉</button>
       </div>
     </div>
   </div>
@@ -269,7 +269,7 @@
       <p>偵測到您同時參與多個訓練群組，請點選要檢視與操作的群組：</p>
       <div id="groupSelectList" class="group-list"></div>
       <div class="modal-actions modal-actions-top" id="groupSelectCloseWrap" style="display:none;">
-        <button class="btn-cancel" onclick="closeModalById('groupSelectModalBg')">關閉</button>
+        <button class="btn-cancel" onclick="closeModalById('groupSelectModalBg')">↩️ 關閉</button>
       </div>
     </div>
   </div>
