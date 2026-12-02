@@ -367,7 +367,7 @@ function buildGroupSelectorCard(groups) {
             style: 'primary',
             color: '#0F766E',
             height: 'sm',
-            flex: 1,
+            flex: 2,
             action: {
               type: 'postback',
               label: '➡️ 選擇',
@@ -541,8 +541,8 @@ function buildScheduleOverviewCarousel(groupId, userId) {
             layout: 'horizontal',
             spacing: 'xs',
             contents: [
-              { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '📤 匯出(含空檔)', data: `action=export_week_text&month=${mStr}&open=1` } },
-              { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '📤 匯出(已排)', data: `action=export_week_text&month=${mStr}&open=0` } }
+              { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '📤 含空檔', data: `action=export_week_text&month=${mStr}&open=1` } },
+              { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '📤 僅已排', data: `action=export_week_text&month=${mStr}&open=0` } }
             ]
           },
           calUrl
@@ -806,13 +806,13 @@ function buildTodayDeductPickerCard(groupId, scheduleId, caps) {
       margin: idx === 0 ? 'none' : 'md',
       contents: [
         { type: 'text', text: safeFlexText(c.courseName, '課程'), size: 'md', weight: 'bold', color: '#1E293B', flex: 3 },
-        { type: 'text', text: `剩 ${bal} 堂`, size: 'sm', weight: 'bold', align: 'end', color: isLow ? '#DC2626' : '#475569', flex: 3 },
+        { type: 'text', text: `剩 ${bal} 堂`, size: 'sm', weight: 'bold', align: 'end', color: isLow ? '#DC2626' : '#475569', flex: 2 },
         {
           type: 'button',
           style: 'primary',
           color: '#D97706',
           height: 'sm',
-          flex: 3,
+          flex: 4,
           action: {
             type: 'postback',
             label: `✅ ${safeFlexText(c.courseName, '課程')} -1`.slice(0, 20),
@@ -970,11 +970,11 @@ function buildAdjustSubPanel(groupId, status, caps) {
 
     const schedParam = status.scheduleId ? `&sched_id=${encodeURIComponent(status.scheduleId)}` : '';
     if (status.voidTxId) {
-      statusRow.contents.push({ type: 'button', style: 'secondary', height: 'sm', flex: 2, action: { type: 'postback', label: '↩️ 撤銷', data: `action=void&tx_id=${status.voidTxId}` } });
+      statusRow.contents.push({ type: 'button', style: 'secondary', height: 'sm', flex: 3, action: { type: 'postback', label: '↩️ 撤銷', data: `action=void&tx_id=${status.voidTxId}` } });
     } else if (status.type === 'confirm_double') {
-      statusRow.contents.push({ type: 'button', style: 'primary', color: '#D97706', height: 'sm', flex: 2, action: { type: 'postback', label: '✅ 再扣', data: `action=delta&course=${encodeURIComponent(status.course)}&val=-1&force=1${schedParam}` } });
+      statusRow.contents.push({ type: 'button', style: 'primary', color: '#D97706', height: 'sm', flex: 3, action: { type: 'postback', label: '✅ 再扣', data: `action=delta&course=${encodeURIComponent(status.course)}&val=-1&force=1${schedParam}` } });
     } else if (status.type === 'confirm_pool') {
-      statusRow.contents.push({ type: 'button', style: 'primary', color: '#0F766E', height: 'sm', flex: 2, action: { type: 'postback', label: '🔄 代扣', data: `action=delta&course=${encodeURIComponent(status.course)}&val=-1&pool=1${schedParam}` } });
+      statusRow.contents.push({ type: 'button', style: 'primary', color: '#0F766E', height: 'sm', flex: 3, action: { type: 'postback', label: '🔄 代扣', data: `action=delta&course=${encodeURIComponent(status.course)}&val=-1&pool=1${schedParam}` } });
     }
 
     headerContents.push(statusRow);
@@ -999,8 +999,8 @@ function buildAdjustSubPanel(groupId, status, caps) {
           spacing: 'xs',
           flex: 4,
           contents: [
-            { type: 'button', style: 'primary', color: '#1E293B', height: 'sm', flex: 1, action: { type: 'postback', label: '➖ 1', data: `action=delta&course=${encodeURIComponent(c.courseName)}&val=-1` } },
-            { type: 'button', style: 'primary', color: '#0F766E', height: 'sm', flex: 1, action: { type: 'postback', label: '➕ 1', data: `action=delta&course=${encodeURIComponent(c.courseName)}&val=1` } }
+            { type: 'button', style: 'primary', color: '#1E293B', height: 'sm', flex: 1, action: { type: 'postback', label: '➖', data: `action=delta&course=${encodeURIComponent(c.courseName)}&val=-1` } },
+            { type: 'button', style: 'primary', color: '#0F766E', height: 'sm', flex: 1, action: { type: 'postback', label: '➕', data: `action=delta&course=${encodeURIComponent(c.courseName)}&val=1` } }
           ]
         }
       ]
@@ -1041,20 +1041,24 @@ function buildSettingsSubPanel(status, caps) {
   ];
 
   if (status && status.text) {
-    const statusRow = {
-      type: 'box',
-      layout: 'horizontal',
-      alignItems: 'center',
-      spacing: 'sm',
-      margin: 'xs',
-      contents: [
-        { type: 'text', text: safeFlexText(status.text, '-'), size: 'xs', color: '#FDE68A', wrap: true, flex: 4 }
-      ]
-    };
+    headerContents.push({
+      type: 'text',
+      text: safeFlexText(status.text, '-'),
+      size: 'xs',
+      color: '#FDE68A',
+      wrap: true,
+      margin: 'xs'
+    });
     if (status.type === 'confirm_reset' && effectiveCaps.canResetGroupData) {
-      statusRow.contents.push({ type: 'button', style: 'primary', color: '#DC2626', height: 'sm', flex: 2, action: { type: 'postback', label: '🗑️ 確定清空', data: 'action=reset_confirm' } });
+      headerContents.push({
+        type: 'button',
+        style: 'primary',
+        color: '#DC2626',
+        height: 'sm',
+        margin: 'sm',
+        action: { type: 'postback', label: '🗑️ 確定清空', data: 'action=reset_confirm' }
+      });
     }
-    headerContents.push(statusRow);
   }
 
   const bodyRows = [];
@@ -1137,12 +1141,22 @@ function buildSubPanelNav(currentTab, caps) {
     buttons.push({ type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '🏠 主選單', data: 'action=panel_hub' } });
   }
 
+  const rows = [];
+  for (let i = 0; i < buttons.length; i += 2) {
+    rows.push({
+      type: 'box',
+      layout: 'horizontal',
+      spacing: 'xs',
+      contents: buttons.slice(i, i + 2)
+    });
+  }
+
   return {
     type: 'box',
-    layout: 'horizontal',
+    layout: 'vertical',
     spacing: 'xs',
-    paddingAll: '6px',
-    contents: buttons
+    paddingAll: '8px',
+    contents: rows
   };
 }
 
