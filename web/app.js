@@ -3,6 +3,7 @@ const LAST_GROUP_STORAGE_KEY = 'lazy_booking_last_group';
 const state = {
   idToken: '',
   groupId: '',
+  groupName: '',
   groups: [],
   userId: '',
   displayName: '',
@@ -25,7 +26,11 @@ const state = {
   inFlight: false,
   lastUndoId: '',
   undoTimer: null,
-  previewAsTrainer: false
+  previewAsTrainer: false,
+  membersSnapshot: [],
+  membersLoading: false,
+  membersSaving: false,
+  autoOpenedMembersTab: false
 };
 
 function escapeHtml(str) {
@@ -59,27 +64,58 @@ function getUserCapabilities() {
       canSetEmoji: false,
       canExportSchedule: false,
       canManageLedger: false,
+      canManageMembers: false,
+      canSyncGroupInfo: false,
       canPreviewTrainerView: false,
       canUseTestTools: false,
       canResetGroupData: false
     };
   }
   if (u.capabilities && typeof u.capabilities === 'object') {
-    return u.capabilities;
+    return Object.assign({
+      canManageSchedule: false,
+      canBookSlots: false,
+      canSetEmoji: false,
+      canExportSchedule: false,
+      canManageLedger: false,
+      canManageMembers: false,
+      canSyncGroupInfo: false,
+      canPreviewTrainerView: false,
+      canUseTestTools: false,
+      canResetGroupData: false
+    }, u.capabilities);
   }
   // 向後相容防呆：未提供 capabilities 時回退安全預設值（不預設賦予 Admin 特權）
   const role = u.role || '';
   const isAdmin = Boolean(u.isAdmin);
+  const isGroupAdmin = Boolean(u.isGroupAdmin);
   return {
     canManageSchedule: role === 'student',
     canBookSlots: role === 'trainer',
     canSetEmoji: role === 'trainer',
-    canExportSchedule: Boolean(role),
+    canExportSchedule: role === 'student' || role === 'trainer',
     canManageLedger: role === 'student',
+    canManageMembers: Boolean(isGroupAdmin || isAdmin),
+    canSyncGroupInfo: Boolean(isGroupAdmin || isAdmin),
     canPreviewTrainerView: isAdmin,
     canUseTestTools: false,
     canResetGroupData: isAdmin
   };
+}
+
+function isPendingView() {
+  const u = getCurrentUser();
+  if (!u) return false;
+  const caps = getUserCapabilities();
+  return !caps.canManageSchedule && !caps.canBookSlots;
+}
+
+function formatGroupRoleLabel(role, isGroupAdmin) {
+  let label = '⏳ 待指派';
+  if (role === 'student') label = '🎓 學生';
+  else if (role === 'trainer') label = '🏋️ 教練';
+  if (isGroupAdmin) label += '・👑 群管';
+  return label;
 }
 
 function isStudentView() {
@@ -166,6 +202,7 @@ function scheduleNextMonthPrefetch(currentMonthStr) {
     clearTimeout(state.prefetchTimer);
     state.prefetchTimer = null;
   }
+  if (isPendingView()) return;
   const nextYm = getNextMonthStr(currentMonthStr);
   if (!nextYm) return;
   const capturedGroupId = state.groupId;
@@ -458,17 +495,23 @@ async function loadMonth(monthStr, autoJump, options) {
       return;
     }
 
-    if (!data.hasStudent) {
-      showFatalError('尚未設定學生管理員', '請先私訊小幫手，點擊「⚙️ 設定 → 重新認領身分 → 我是學生」完成綁定後再開啟月曆。');
-      return;
-    }
-
-    if (data.monthStr) {
+    applyMonthData(data, true);
+    if (data.monthStr && !isPendingView()) {
       state.monthCache[data.monthStr] = data;
     }
-    applyMonthData(data, true);
     showLoading(false);
-    scheduleNextMonthPrefetch(data.monthStr);
+    if (!isPendingView()) {
+      scheduleNextMonthPrefetch(data.monthStr);
+    }
+
+    // 支援 URL 參數 openTab=members 自動開啟成員管理 Modal（僅具管理權限時生效）
+    if (!state.autoOpenedMembersTab) {
+      const urlParams = new URLSearchParams(window.location.search);
+      if (urlParams.get('openTab') === 'members' && getUserCapabilities().canManageMembers) {
+        state.autoOpenedMembersTab = true;
+        openMembersModal();
+      }
+    }
   } catch (err) {
     if (err && err.message === 'AUTH_REDIRECT') return;
     if (err && err.errorCode === 'NO_GROUP') {
@@ -500,8 +543,15 @@ function applyMonthData(data, initTabIfEmpty) {
   if (Array.isArray(data.groups)) {
     state.groups = data.groups;
   }
-  state.currentMonthStr = data.monthStr;
-  state.draftDailyMax = data.config.dailyMax;
+  const matchedGrp = (state.groups || []).find(g => g.groupId === state.groupId);
+  state.groupName = data.groupName || (matchedGrp && matchedGrp.groupName) || state.groupName || '';
+  state.currentMonthStr = data.monthStr || state.currentMonthStr;
+  state.draftDailyMax = (data.config && data.config.dailyMax) ? data.config.dailyMax : 2;
+
+  if (isPendingView()) {
+    renderAll();
+    return;
+  }
 
   if (initTabIfEmpty && !state.currentTab) {
     state.currentTab = isStudentView() ? 'calendar' : 'overview';
@@ -515,15 +565,18 @@ function openGroupSelectModal(groupsList, mandatory) {
   const closeWrap = document.getElementById('groupSelectCloseWrap');
 
   if (!list || list.length === 0) {
-    container.innerHTML = `<div class="ov-empty">尚未偵測到訓練群組，請先在 LINE 群組中發送任一訊息。</div>`;
+    container.innerHTML = `<div class="ov-empty">尚未偵測到訓練群組，請先在 LINE 群組中完成登記或報到。</div>`;
   } else {
     container.innerHTML = list.map(g => {
       const isCurrent = g.groupId === state.groupId;
-      const roleText = g.role === 'student' ? '學生管理員' : '教練';
+      const roleText = formatGroupRoleLabel(g.role, Boolean(g.isGroupAdmin));
       return `
         <button class="group-option-btn ${isCurrent ? 'active-grp' : ''}" onclick="selectGroup('${escapeHtml(g.groupId)}', this)">
-          <span>${escapeHtml(g.groupName || '訓練群組')}</span>
-          <span class="group-role-tag">${roleText}${isCurrent ? ' ✓' : ''}</span>
+          <div class="group-option-info">
+            <span class="group-option-name">${escapeHtml(g.groupName || '訓練群組')}</span>
+            <span class="group-option-meta">${escapeHtml(roleText)}</span>
+          </div>
+          <span class="group-role-tag">${isCurrent ? '目前群組 ✓' : '切換 ▸'}</span>
         </button>
       `;
     }).join('');
@@ -654,6 +707,25 @@ function renderAll() {
   const currentUser = getCurrentUser();
   if (!currentUser) return;
 
+  // 頂部顯示真實群組名稱副標
+  const subEl = document.getElementById('groupNameSubtitle');
+  if (subEl) {
+    if (state.groupName) {
+      subEl.textContent = `📍 ${state.groupName}`;
+      subEl.style.display = 'block';
+    } else {
+      subEl.style.display = 'none';
+    }
+  }
+
+  const caps = getUserCapabilities();
+
+  // 依 capabilities 控制「👥 成員」管理按鈕（僅 canManageMembers === true 顯示）
+  const membersBtn = document.getElementById('btnMembers');
+  if (membersBtn) {
+    membersBtn.style.display = caps.canManageMembers ? 'inline-block' : 'none';
+  }
+
   // 多群組切換按鈕
   const switchBtn = document.getElementById('btnSwitchGroup');
   if (switchBtn) {
@@ -661,7 +733,6 @@ function renderAll() {
   }
 
   // 依 capabilities 控制右上角「教練視角預覽」切換按鈕（一般非 Admin 學生隱藏）
-  const caps = getUserCapabilities();
   const prevBtn = document.getElementById('btnRolePreview');
   if (caps.canPreviewTrainerView && caps.canManageSchedule) {
     prevBtn.style.display = 'inline-block';
@@ -671,15 +742,86 @@ function renderAll() {
     state.previewAsTrainer = false;
   }
 
+  const isPending = isPendingView();
   const isStudent = isStudentView();
   const badge = document.getElementById('roleBadge');
   const myTag = currentUser.avatarEmoji || currentUser.displayName;
-  badge.textContent = isStudent ? `學生｜${myTag}` : (state.previewAsTrainer ? `教練預覽｜${myTag}` : `教練｜${myTag}`);
-  badge.className = isStudent ? 'badge' : 'badge trainer';
+  const adminCrown = currentUser.isGroupAdmin ? ' 👑' : '';
 
+  if (isPending) {
+    badge.textContent = `⏳ 待指派｜${myTag}${adminCrown}`;
+    badge.className = 'badge pending';
+  } else if (isStudent) {
+    badge.textContent = `🎓 學生｜${myTag}${adminCrown}`;
+    badge.className = 'badge';
+  } else if (state.previewAsTrainer) {
+    badge.textContent = `🔄 教練預覽｜${myTag}${adminCrown}`;
+    badge.className = 'badge trainer';
+  } else {
+    badge.textContent = `🏋️ 教練｜${myTag}${adminCrown}`;
+    badge.className = 'badge trainer';
+  }
+
+  const topbarTabs = document.getElementById('topbarTabs');
+  const topbarMonthNav = document.getElementById('topbarMonthNav');
+  const noStudentBanner = document.getElementById('noStudentBanner');
+  const pendingView = document.getElementById('pendingView');
   const studentControlsEl = document.getElementById('studentControls');
   const studentBottomBarEl = document.getElementById('studentBottomBar');
   const trainerControlsEl = document.getElementById('trainerControls');
+  const viewOverviewEl = document.getElementById('viewOverview');
+  const viewCalendarEl = document.getElementById('viewCalendar');
+
+  // pending 身分專屬降級畫面：隱藏月曆與排課控制列
+  if (isPending) {
+    if (topbarTabs) topbarTabs.style.display = 'none';
+    if (topbarMonthNav) topbarMonthNav.style.display = 'none';
+    if (noStudentBanner) noStudentBanner.style.display = 'none';
+    studentControlsEl.style.display = 'none';
+    studentBottomBarEl.style.display = 'none';
+    trainerControlsEl.style.display = 'none';
+    viewOverviewEl.style.display = 'none';
+    viewCalendarEl.style.display = 'none';
+    document.getElementById('rescheduleBanner').style.display = 'none';
+
+    if (pendingView) {
+      pendingView.style.display = 'flex';
+      const pendingTitle = document.getElementById('pendingTitle');
+      const pendingMessage = document.getElementById('pendingMessage');
+      const pendingAdminHint = document.getElementById('pendingAdminHint');
+      const btnPendingManage = document.getElementById('btnPendingManageMembers');
+      const btnPendingSwitch = document.getElementById('btnPendingSwitchGroup');
+
+      if (pendingTitle) {
+        pendingTitle.textContent = caps.canManageMembers ? '👑 群組管理員初始化' : '等待指派群組身分';
+      }
+      if (pendingMessage) {
+        const displayGroup = state.groupName || '此訓練群組';
+        pendingMessage.textContent = `⏳ 您已成功加入「${displayGroup}」，請等待群組管理員為您指派學生或教練身分。`;
+      }
+      if (pendingAdminHint) {
+        pendingAdminHint.style.display = caps.canManageMembers ? 'block' : 'none';
+      }
+      if (btnPendingManage) {
+        btnPendingManage.style.display = caps.canManageMembers ? 'block' : 'none';
+      }
+      if (btnPendingSwitch) {
+        btnPendingSwitch.style.display = (state.groups && state.groups.length > 1) ? 'block' : 'none';
+      }
+    }
+    return;
+  }
+
+  // 非 pending 身分：顯示完整月曆與對應控制列
+  if (pendingView) pendingView.style.display = 'none';
+  if (topbarTabs) topbarTabs.style.display = 'flex';
+  if (topbarMonthNav) topbarMonthNav.style.display = 'flex';
+  if (noStudentBanner) {
+    noStudentBanner.style.display = (!state.monthData.hasStudent && !isStudent) ? 'block' : 'none';
+  }
+  viewOverviewEl.style.display = state.currentTab === 'overview' ? 'flex' : 'none';
+  viewCalendarEl.style.display = state.currentTab === 'calendar' ? 'block' : 'none';
+
   studentControlsEl.style.display = isStudent ? 'flex' : 'none';
   studentBottomBarEl.style.display = isStudent ? 'flex' : 'none';
   trainerControlsEl.style.display = isStudent ? 'none' : 'flex';
@@ -1620,5 +1762,207 @@ async function runImportText(dryRun) {
       updateSyncBar();
     }
     state.inFlight = false;
+  }
+}
+
+// ==========================================
+// 群組成員管理與群組名稱同步 Modal
+// ==========================================
+function renderMembersList(members) {
+  const listEl = document.getElementById('membersList');
+  if (!listEl) return;
+
+  if (!Array.isArray(members) || members.length === 0) {
+    listEl.innerHTML = `<div class="ov-empty">目前尚未偵測到其他成員，請成員在群組點「🙋 成員報到」或直接開啟月曆。</div>`;
+    return;
+  }
+
+  listEl.innerHTML = members.map(m => {
+    const isSelf = m.userId === state.userId;
+    const emojiPart = m.avatarEmoji ? `${escapeHtml(m.avatarEmoji)} ` : '';
+    const roleVal = m.role || 'pending';
+    const isAdminChecked = m.isGroupAdmin ? 'checked' : '';
+    return `
+      <div class="member-row" data-user-id="${escapeHtml(m.userId)}">
+        <div class="member-info">
+          <div class="member-name">${emojiPart}${escapeHtml(m.displayName || '群組成員')}${isSelf ? ' <span class="member-self-tag">(我)</span>' : ''}</div>
+        </div>
+        <div class="member-controls">
+          <select class="member-role-select" data-user-id="${escapeHtml(m.userId)}" aria-label="${escapeHtml(m.displayName || '成員')}角色">
+            <option value="pending" ${roleVal === 'pending' ? 'selected' : ''}>⏳ 待指派</option>
+            <option value="student" ${roleVal === 'student' ? 'selected' : ''}>🎓 學生</option>
+            <option value="trainer" ${roleVal === 'trainer' ? 'selected' : ''}>🏋️ 教練</option>
+          </select>
+          <label class="member-admin-label">
+            <input type="checkbox" class="member-admin-checkbox" data-user-id="${escapeHtml(m.userId)}" ${isAdminChecked} />
+            👑 群管
+          </label>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function openMembersModal() {
+  const caps = getUserCapabilities();
+  if (!caps.canManageMembers) return;
+
+  const modalBg = document.getElementById('membersModalBg');
+  const groupNameEl = document.getElementById('membersGroupName');
+  const syncBtn = document.getElementById('btnSyncGroupName');
+  const saveBtn = document.getElementById('btnSaveMembers');
+  const listEl = document.getElementById('membersList');
+
+  if (groupNameEl) groupNameEl.textContent = state.groupName || '訓練群組';
+  if (syncBtn) syncBtn.style.display = caps.canSyncGroupInfo ? 'inline-block' : 'none';
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = '載入中...';
+  }
+  if (listEl) listEl.innerHTML = `<div class="ov-empty">⏳ 正在載入成員清單...</div>`;
+  if (modalBg) modalBg.style.display = 'flex';
+
+  state.membersLoading = true;
+  try {
+    const res = await callGasApi('apiGetGroupMembers', {}, false);
+    if (!res || res.needSelectGroup) {
+      closeModalById('membersModalBg');
+      return;
+    }
+    if (res.groupName) {
+      state.groupName = res.groupName;
+      if (groupNameEl) groupNameEl.textContent = res.groupName;
+      const subEl = document.getElementById('groupNameSubtitle');
+      if (subEl) {
+        subEl.textContent = `📍 ${res.groupName}`;
+        subEl.style.display = 'block';
+      }
+    }
+    state.membersSnapshot = Array.isArray(res.members) ? res.members : [];
+    renderMembersList(state.membersSnapshot);
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '儲存變更';
+    }
+  } catch (err) {
+    if (err && err.message === 'AUTH_REDIRECT') return;
+    if (listEl) {
+      listEl.innerHTML = `<div class="ov-empty">❌ 載入成員清單失敗：${escapeHtml((err && err.message) ? err.message : String(err))}</div>`;
+    }
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = '儲存變更';
+    }
+  } finally {
+    state.membersLoading = false;
+  }
+}
+
+async function syncGroupNameFromModal() {
+  if (!getUserCapabilities().canSyncGroupInfo || state.inFlight) return;
+  const syncBtn = document.getElementById('btnSyncGroupName');
+  const origText = syncBtn ? syncBtn.textContent : '';
+  state.inFlight = true;
+  if (syncBtn) {
+    syncBtn.disabled = true;
+    syncBtn.textContent = '同步中...';
+  }
+  try {
+    const res = await callGasApi('apiSyncGroupName', {}, true);
+    if (res && res.groupName) {
+      state.groupName = res.groupName;
+      if (state.monthData) state.monthData.groupName = res.groupName;
+      if (Array.isArray(state.groups)) {
+        state.groups.forEach(g => {
+          if (g.groupId === state.groupId) g.groupName = res.groupName;
+        });
+      }
+      const groupNameEl = document.getElementById('membersGroupName');
+      if (groupNameEl) groupNameEl.textContent = res.groupName;
+      const subEl = document.getElementById('groupNameSubtitle');
+      if (subEl) {
+        subEl.textContent = `📍 ${res.groupName}`;
+        subEl.style.display = 'block';
+      }
+      showToast(`✅ 已同步群組名稱：${res.groupName}`, 'success');
+    }
+  } catch (err) {
+    if (err && err.message === 'AUTH_REDIRECT') return;
+    showToast('❌ ' + ((err && err.message) ? err.message : String(err)), 'error', 4200);
+  } finally {
+    if (syncBtn) {
+      syncBtn.disabled = false;
+      syncBtn.textContent = origText;
+    }
+    state.inFlight = false;
+  }
+}
+
+async function saveGroupMembers() {
+  if (!getUserCapabilities().canManageMembers || state.membersLoading || state.membersSaving) return;
+
+  const snapMap = {};
+  (state.membersSnapshot || []).forEach(m => {
+    snapMap[m.userId] = m;
+  });
+
+  const updates = [];
+  document.querySelectorAll('#membersList .member-row[data-user-id]').forEach(row => {
+    const uid = row.getAttribute('data-user-id');
+    const roleSel = row.querySelector('.member-role-select');
+    const adminCb = row.querySelector('.member-admin-checkbox');
+    if (!uid || !roleSel || !adminCb) return;
+
+    const newRole = roleSel.value;
+    const newIsAdmin = Boolean(adminCb.checked);
+    const orig = snapMap[uid];
+    if (!orig || orig.role !== newRole || Boolean(orig.isGroupAdmin) !== newIsAdmin) {
+      updates.push({
+        userId: uid,
+        role: newRole,
+        isGroupAdmin: newIsAdmin
+      });
+    }
+  });
+
+  if (updates.length === 0) {
+    showToast('ℹ️ 尚未修改任何成員身分', 'info');
+    return;
+  }
+
+  const saveBtn = document.getElementById('btnSaveMembers');
+  const origText = saveBtn ? saveBtn.textContent : '儲存變更';
+  state.membersSaving = true;
+  state.activeWrites++;
+  updateSyncBar();
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = '儲存中...';
+  }
+
+  try {
+    const res = await callGasApi('apiBatchUpdateGroupMembers', { updates }, true);
+    if (!res || res.needSelectGroup) return;
+
+    if (Array.isArray(res.members)) {
+      state.membersSnapshot = res.members;
+    }
+    closeModalById('membersModalBg');
+    showToast(`✅ 已更新 ${updates.length} 位成員身分`, 'success');
+
+    invalidateFrontendMonthCache(null, true);
+    state.currentTab = '';
+    await loadMonth(state.currentMonthStr || '', false, { skipCache: true });
+  } catch (err) {
+    if (err && err.message === 'AUTH_REDIRECT') return;
+    showToast('❌ ' + ((err && err.message) ? err.message : String(err)), 'error', 4200);
+  } finally {
+    state.membersSaving = false;
+    state.activeWrites = Math.max(0, state.activeWrites - 1);
+    updateSyncBar();
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = origText;
+    }
   }
 }

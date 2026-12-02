@@ -1,9 +1,10 @@
 /** @OnlyCurrentDoc */
 /**
- * 健身房課堂與排課管理 LINE Bot (Phase 3.3 完整版：效能提速・防洗版・今日下課選專項扣課・角色切換修復・一鍵復原・自動化測試)
+ * 健身房課堂與排課管理 LINE Bot (Task 06：群組登記與真實名稱、多對多 RBAC、LIFF 成員管理與備份納管)
  */
 
 const SHEETS = {
+  GROUPS: 'Groups',
   USERS: 'Users',
   COURSES: 'Courses',
   LEDGER: 'Ledger',
@@ -21,18 +22,19 @@ const DEFAULT_COURSES = [
 ];
 
 // ==========================================
-// 1. 初始化試算表（僅於首次安裝或重置時執行，日常 API 不重複執行）
+// 1. 初始化試算表（僅於首次安裝或遷移時執行，自動補齊缺失工作表與欄位，不覆蓋既有資料）
 // ==========================================
 function initSheets() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const schemas = {
-    [SHEETS.USERS]: ['group_id', 'user_id', 'display_name', 'role', 'status', 'updated_at', 'avatar_emoji'],
+    [SHEETS.GROUPS]: ['group_id', 'group_name', 'status', 'owner_user_id', 'created_at', 'updated_at'],
+    [SHEETS.USERS]: ['group_id', 'user_id', 'display_name', 'role', 'status', 'updated_at', 'avatar_emoji', 'is_group_admin'],
     [SHEETS.COURSES]: ['group_id', 'course_name', 'is_pool', 'low_threshold', 'is_active'],
     [SHEETS.LEDGER]: ['tx_id', 'timestamp', 'group_id', 'user_id', 'operator_name', 'tx_type', 'course_name', 'delta', 'note', 'ref_tx_id', 'schedule_id', 'webhook_event_id'],
     [SHEETS.LOGS]: ['timestamp', 'group_id', 'event_type', 'error_message', 'raw_payload'],
     [SHEETS.SCHED_CONFIG]: ['group_id', 'start_hour', 'end_hour', 'default_weekly_max', 'daily_max', 'fixed_blocks_json'],
     [SHEETS.WEEKLY_RULES]: ['group_id', 'week_start', 'max_sessions'],
-    [SHEETS.SCHEDULES]: ['schedule_id', 'group_id', 'date', 'hour', 'status', 'trainer_id', 'trainer_name', 'course_name', 'updated_at', 'deducted_tx_id']
+    [SHEETS.SCHEDULES]: ['schedule_id', 'group_id', 'date', 'hour', 'status', 'trainer_id', 'trainer_name', 'course_name', 'updated_at', 'deducted_tx_id', 'student_ids']
   };
 
   Object.keys(schemas).forEach(name => {

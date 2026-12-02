@@ -17,18 +17,22 @@
 
   <div class="topbar">
     <div class="topbar-row">
-      <div class="title">📅 課程排課月曆</div>
+      <div class="title-block">
+        <div class="title">📅 課程排課月曆</div>
+        <div id="groupNameSubtitle" class="group-subtitle" style="display:none;"></div>
+      </div>
       <div class="topbar-actions">
+        <button id="btnMembers" class="btn-members" style="display:none;" onclick="openMembersModal()">👥 成員</button>
         <button id="btnSwitchGroup" class="btn-group-switch" style="display:none;" onclick="openGroupSelectModal()">🔀 切換群組</button>
         <button id="btnRolePreview" class="btn-preview" style="display:none;" onclick="togglePreviewRole()">🔄 教練視角</button>
         <div id="roleBadge" class="badge">載入中</div>
       </div>
     </div>
-    <div class="tabs">
+    <div id="topbarTabs" class="tabs">
       <button id="tabOverview" class="tab-btn" onclick="switchTab('overview')">📋 排課清單</button>
       <button id="tabCalendar" class="tab-btn active" onclick="switchTab('calendar')">🗓️ 月曆視圖</button>
     </div>
-    <div class="month-nav">
+    <div id="topbarMonthNav" class="month-nav">
       <button id="btnPrevMonth" onclick="shiftMonth(-1)">◀ 上月</button>
       <div id="monthLabel" class="month-label">---- 年 -- 月</div>
       <button id="btnNextMonth" onclick="shiftMonth(1)">下月 ▶</button>
@@ -45,6 +49,27 @@
   <div id="undoBanner" class="undo-banner">
     <span id="undoText">✅ 已完成操作</span>
     <button id="btnUndo" onclick="execUndo()">↩️ 復原</button>
+  </div>
+
+  <!-- 尚未指派學生提示橫幅（教練檢視且群組尚未指派學生時顯示） -->
+  <div id="noStudentBanner" class="notice-banner" style="display:none;">
+    <span>ℹ️ 本群組尚未指派學生，待群組管理員於「👥 成員」設定學生並開放時段後即可認領。</span>
+  </div>
+
+  <!-- pending 身分專屬降級畫面 -->
+  <div id="pendingView" class="pending-wrap" style="display:none;">
+    <div class="pending-card">
+      <div class="pending-icon">⏳</div>
+      <h2 id="pendingTitle" class="pending-title">等待指派群組身分</h2>
+      <p id="pendingMessage" class="pending-desc"></p>
+      <p id="pendingAdminHint" class="pending-admin-hint" style="display:none;">
+        👑 您是目前群組的管理員，可直接點擊下方按鈕為自己與成員分配學生或教練身分。
+      </p>
+      <div class="pending-actions">
+        <button id="btnPendingManageMembers" class="btn-primary" style="display:none;" onclick="openMembersModal()">👥 立即設定成員身分</button>
+        <button id="btnPendingSwitchGroup" class="btn-secondary" style="display:none;" onclick="openGroupSelectModal()">🔀 切換其他群組</button>
+      </div>
+    </div>
   </div>
 
   <!-- 學生管理員控制列 -->
@@ -211,6 +236,28 @@
         <button id="btnImportDryRun" class="btn-secondary" onclick="runImportText(true)">🔍 1. 先檢查有無衝突</button>
         <button id="btnImportCommit" class="btn-primary" onclick="runImportText(false)">✅ 2. 確認無衝突並匯入</button>
         <button class="btn-cancel" onclick="closeModalById('importModalBg')">關閉</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 群組成員管理 Modal（僅 canManageMembers === true 可開啟） -->
+  <div id="membersModalBg" class="modal-bg" onclick="closeModals(event)">
+    <div class="modal members-modal" onclick="event.stopPropagation()">
+      <h3>👥 群組成員與權限管理</h3>
+      <div class="members-group-bar">
+        <div class="members-group-name-wrap">
+          <span class="members-group-label">目前群組</span>
+          <strong id="membersGroupName" class="members-group-name">載入中...</strong>
+        </div>
+        <button id="btnSyncGroupName" class="btn-sm accent" onclick="syncGroupNameFromModal()">🔄 同步名稱</button>
+      </div>
+      <p>批次設定成員功能角色與群組管理員權限（靜默儲存，不會推播訊息打擾群組）：</p>
+      <div id="membersList" class="members-list">
+        <div class="ov-empty">載入成員清單中...</div>
+      </div>
+      <div class="modal-actions members-modal-footer">
+        <button id="btnSaveMembers" class="btn-primary" onclick="saveGroupMembers()">儲存變更</button>
+        <button class="btn-cancel" onclick="closeModalById('membersModalBg')">關閉</button>
       </div>
     </div>
   </div>

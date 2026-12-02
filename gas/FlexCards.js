@@ -1,25 +1,24 @@
 // ==========================================
-// 9. Flex Message 安全文字處理與群組入口／群組選擇器卡片
+// 9. Flex Message 安全文字處理、群組登記／入口與群組選擇器卡片
 // ==========================================
 function safeFlexText(value, fallback) {
   const s = String(value === undefined || value === null ? '' : value).trim();
   return s || (fallback || '-');
 }
 
-function buildGroupPortalCard(groupId) {
-  const liffId = getLiffId();
-  const liffUrl = liffId
-    ? `https://liff.line.me/${liffId}?groupId=${encodeURIComponent(groupId || '')}`
-    : (getWebAppExecUrl() ? `${getWebAppExecUrl()}?groupId=${encodeURIComponent(groupId || '')}` : 'https://liff.line.me/');
+function formatRoleBadgeText(role, isGroupAdmin) {
+  let label = '⏳ 待指派';
+  if (role === 'student') label = '🎓 學生';
+  else if (role === 'trainer') label = '🏋️ 教練';
+  if (isGroupAdmin) label += '・👑 群管';
+  return label;
+}
 
-  const basicId = getBotBasicId();
-  const oaUrl = basicId
-    ? `https://line.me/R/oaMessage/${encodeURIComponent(basicId)}/?${encodeURIComponent('選單')}`
-    : 'https://line.me/R/oaMessage/@line/?%E9%81%B8%E5%96%AE';
-
+function buildUnregisteredGroupCard(groupId) {
+  const groupName = getGroupDisplayName(groupId, false);
   return {
     type: 'flex',
-    altText: '課程排程與堂數小幫手',
+    altText: '尚未登記此群組',
     contents: {
       type: 'bubble',
       header: {
@@ -28,7 +27,8 @@ function buildGroupPortalCard(groupId) {
         backgroundColor: '#1E293B',
         paddingAll: '14px',
         contents: [
-          { type: 'text', text: '🏋️ 課程排程與堂數小幫手', weight: 'bold', color: '#FFFFFF', size: 'md' }
+          { type: 'text', text: '📝 尚未登記此群組', weight: 'bold', color: '#FFFFFF', size: 'md' },
+          { type: 'text', text: safeFlexText('📍 ' + groupName, '📍 訓練群組'), size: 'xs', color: '#CBD5E1', margin: 'xs', wrap: true }
         ]
       },
       body: {
@@ -39,7 +39,136 @@ function buildGroupPortalCard(groupId) {
         contents: [
           {
             type: 'text',
-            text: '請選擇下方功能（為避免群組洗版，扣課、查詢餘額與個人設定請使用一對一私訊）：',
+            text: '本群組尚未啟用課程小幫手。請由首位成員點擊下方「📝 登記此群組」，登記者將自動成為群組管理員，並可於月曆「👥 成員」頁面統一指派學生與教練身分。',
+            size: 'xs',
+            color: '#475569',
+            wrap: true
+          }
+        ]
+      },
+      footer: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'sm',
+        paddingAll: '12px',
+        contents: [
+          {
+            type: 'button',
+            style: 'primary',
+            color: '#0F766E',
+            height: 'sm',
+            action: {
+              type: 'postback',
+              label: '📝 登記此群組',
+              data: 'action=register_group'
+            }
+          }
+        ]
+      }
+    }
+  };
+}
+
+function buildGroupRegisteredCard(groupId, groupName, ownerName) {
+  const displayGroupName = safeFlexText(groupName || getGroupDisplayName(groupId, false), '訓練群組');
+  const safeOwner = safeFlexText(ownerName, '您');
+  const membersUrl = buildLiffCalendarUrl(groupId, 'members')
+    || (getWebAppExecUrl() ? `${getWebAppExecUrl()}?groupId=${encodeURIComponent(groupId || '')}` : 'https://liff.line.me/');
+  const oaUrl = buildOaMessageUrl('選單') || 'https://line.me/R/oaMessage/@line/?%E9%81%B8%E5%96%AE';
+
+  return {
+    type: 'flex',
+    altText: `已完成群組登記：${displayGroupName}`,
+    contents: {
+      type: 'bubble',
+      header: {
+        type: 'box',
+        layout: 'vertical',
+        backgroundColor: '#0F766E',
+        paddingAll: '14px',
+        contents: [
+          { type: 'text', text: '✅ 群組登記完成', weight: 'bold', color: '#FFFFFF', size: 'md' },
+          { type: 'text', text: safeFlexText('📍 ' + displayGroupName, '📍 訓練群組'), size: 'xs', color: '#CCFBF1', margin: 'xs', wrap: true }
+        ]
+      },
+      body: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'sm',
+        paddingAll: '14px',
+        contents: [
+          {
+            type: 'text',
+            text: `👑 ${safeOwner} 已成為首位群組管理員！請開啟 LIFF「👥 成員管理」幫自己與成員分配學生／教練身分。`,
+            size: 'xs',
+            color: '#334155',
+            wrap: true
+          }
+        ]
+      },
+      footer: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'sm',
+        paddingAll: '12px',
+        contents: [
+          {
+            type: 'button',
+            style: 'primary',
+            color: '#0369A1',
+            height: 'sm',
+            action: {
+              type: 'uri',
+              label: '👥 開啟 LIFF 指派成員身分',
+              uri: membersUrl
+            }
+          },
+          {
+            type: 'button',
+            style: 'secondary',
+            height: 'sm',
+            action: {
+              type: 'uri',
+              label: '💬 前往私訊操作',
+              uri: oaUrl
+            }
+          }
+        ]
+      }
+    }
+  };
+}
+
+function buildGroupPortalCard(groupId) {
+  const groupName = safeFlexText(getGroupDisplayName(groupId, false), '訓練群組');
+  const liffUrl = buildLiffCalendarUrl(groupId)
+    || (getWebAppExecUrl() ? `${getWebAppExecUrl()}?groupId=${encodeURIComponent(groupId || '')}` : 'https://liff.line.me/');
+  const oaUrl = buildOaMessageUrl('選單') || 'https://line.me/R/oaMessage/@line/?%E9%81%B8%E5%96%AE';
+
+  return {
+    type: 'flex',
+    altText: `課程排程與堂數小幫手｜${groupName}`,
+    contents: {
+      type: 'bubble',
+      header: {
+        type: 'box',
+        layout: 'vertical',
+        backgroundColor: '#1E293B',
+        paddingAll: '14px',
+        contents: [
+          { type: 'text', text: safeFlexText('📍 ' + groupName, '📍 訓練群組'), weight: 'bold', color: '#FFFFFF', size: 'md', wrap: true },
+          { type: 'text', text: '🏋️ 課程排程與堂數小幫手', size: 'xs', color: '#CBD5E1', margin: 'xs' }
+        ]
+      },
+      body: {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'sm',
+        paddingAll: '14px',
+        contents: [
+          {
+            type: 'text',
+            text: '請選擇下方功能（為避免群組洗版，扣課、查詢餘額與個人設定請使用一對一私訊；首次使用可先點「🙋 成員報到」建檔）：',
             size: 'xs',
             color: '#475569',
             wrap: true
@@ -59,7 +188,7 @@ function buildGroupPortalCard(groupId) {
             height: 'sm',
             action: {
               type: 'uri',
-              label: '📅 開啟排課月曆',
+              label: '📅 開啟月曆',
               uri: liffUrl
             }
           },
@@ -69,8 +198,18 @@ function buildGroupPortalCard(groupId) {
             height: 'sm',
             action: {
               type: 'uri',
-              label: '💬 私訊操作（扣課／查詢／設定）',
+              label: '💬 私訊操作',
               uri: oaUrl
+            }
+          },
+          {
+            type: 'button',
+            style: 'secondary',
+            height: 'sm',
+            action: {
+              type: 'postback',
+              label: '🙋 成員報到',
+              data: 'action=member_checkin'
             }
           }
         ]
@@ -80,12 +219,10 @@ function buildGroupPortalCard(groupId) {
 }
 
 function buildTestToolbarCard(groupId, currentRole, statusNote) {
-  const roleLabel = currentRole === 'student' ? '目前身分：學生管理員' : '目前身分：真實教練';
-  const bodyText = statusNote || '可一鍵執行後端 17 項自動化沙盒測試，或快速切換帳號身分並自動清除快取。';
-  const liffId = getLiffId();
-  const liffUrl = liffId
-    ? `https://liff.line.me/${liffId}?groupId=${encodeURIComponent(groupId || '')}`
-    : (getWebAppExecUrl() ? `${getWebAppExecUrl()}?groupId=${encodeURIComponent(groupId || '')}` : 'https://liff.line.me/');
+  const roleLabel = currentRole === 'student' ? '目前身分：學生管理員' : (currentRole === 'trainer' ? '目前身分：真實教練' : '目前身分：待指派');
+  const bodyText = statusNote || '可一鍵執行後端自動化沙盒測試，或快速切換帳號身分並自動清除快取。';
+  const liffUrl = buildLiffCalendarUrl(groupId)
+    || (getWebAppExecUrl() ? `${getWebAppExecUrl()}?groupId=${encodeURIComponent(groupId || '')}` : 'https://liff.line.me/');
 
   return {
     type: 'flex',
@@ -130,7 +267,7 @@ function buildTestToolbarCard(groupId, currentRole, statusNote) {
             height: 'sm',
             action: {
               type: 'postback',
-              label: '🚀 一鍵跑後端全測（17 項）',
+              label: '🚀 一鍵跑後端全測（24 項）',
               data: 'action=test_run_all'
             }
           },
@@ -173,29 +310,74 @@ function buildTestToolbarCard(groupId, currentRole, statusNote) {
 
 function buildGroupSelectorCard(groups) {
   const list = Array.isArray(groups) ? groups.slice(0, 10) : [];
-  const buttons = list.length > 0
-    ? list.map(g => {
-      const roleLabel = g.role === 'student' ? '學生' : '教練';
-      const label = safeFlexText(`${g.groupName || '訓練群組'} (${roleLabel})`, '選擇群組').slice(0, 20);
-      return {
-        type: 'button',
-        style: 'primary',
-        color: '#0F766E',
-        height: 'sm',
-        action: {
-          type: 'postback',
-          label: label,
-          data: `action=switch_group&groupId=${encodeURIComponent(g.groupId)}`
-        }
-      };
-    })
-    : [{
+  const bodyContents = [];
+
+  if (list.length === 0) {
+    bodyContents.push({
       type: 'text',
-      text: '目前沒有可用的訓練群組，請先在群組發送任一訊息完成綁定。',
+      text: '目前沒有可用的訓練群組，請先在群組點擊「📝 登記此群組」或「🙋 成員報到」。',
       size: 'xs',
       color: '#64748B',
       wrap: true
-    }];
+    });
+  } else {
+    bodyContents.push({
+      type: 'text',
+      text: '偵測到您加入多個訓練群組，請選擇本次要操作的群組：',
+      size: 'xs',
+      color: '#475569',
+      wrap: true
+    });
+
+    list.forEach(g => {
+      const roleTag = formatRoleBadgeText(g.role, Boolean(g.isGroupAdmin));
+      bodyContents.push({ type: 'separator', margin: 'md' });
+      bodyContents.push({
+        type: 'box',
+        layout: 'horizontal',
+        alignItems: 'center',
+        spacing: 'sm',
+        margin: 'md',
+        contents: [
+          {
+            type: 'box',
+            layout: 'vertical',
+            flex: 3,
+            spacing: 'xs',
+            contents: [
+              {
+                type: 'text',
+                text: safeFlexText(g.groupName, '訓練群組'),
+                weight: 'bold',
+                size: 'sm',
+                color: '#0F172A',
+                wrap: true
+              },
+              {
+                type: 'text',
+                text: safeFlexText(roleTag, '⏳ 待指派'),
+                size: 'xs',
+                color: '#64748B',
+                wrap: true
+              }
+            ]
+          },
+          {
+            type: 'button',
+            style: 'primary',
+            color: '#0F766E',
+            height: 'sm',
+            flex: 1,
+            action: {
+              type: 'postback',
+              label: '選擇',
+              data: `action=switch_group&groupId=${encodeURIComponent(g.groupId)}`
+            }
+          }
+        ]
+      });
+    });
+  }
 
   return {
     type: 'flex',
@@ -214,18 +396,9 @@ function buildGroupSelectorCard(groups) {
       body: {
         type: 'box',
         layout: 'vertical',
-        spacing: 'sm',
+        spacing: 'xs',
         paddingAll: '12px',
-        contents: [
-          { type: 'text', text: '偵測到您加入多個訓練群組，請選擇本次要操作的群組：', size: 'xs', color: '#475569', wrap: true }
-        ]
-      },
-      footer: {
-        type: 'box',
-        layout: 'vertical',
-        spacing: 'sm',
-        paddingAll: '12px',
-        contents: buttons
+        contents: bodyContents
       }
     }
   };
@@ -395,36 +568,8 @@ function pushCompactTextToGroup(groupId, text) {
 }
 
 // ==========================================
-// 11. Flex Message 卡片產生器（小螢幕精簡短字＋今日下課選專項扣課）
+// 11. Flex Message 1 對 1 管理面板（依 capabilities 動態渲染）
 // ==========================================
-function buildWelcomeCard() {
-  return {
-    type: 'flex',
-    altText: '請點選您的身分',
-    contents: {
-      type: 'bubble',
-      body: {
-        type: 'box',
-        layout: 'vertical',
-        spacing: 'sm',
-        contents: [
-          { type: 'text', text: '🏋️ 課程管理系統已就緒', weight: 'bold', size: 'md', color: '#0F172A' },
-          { type: 'text', text: '請先點選您的身分（綁定後隨時輸入「選單」或「管理」即可開啟面板）：', wrap: true, size: 'xs', color: '#475569' }
-        ]
-      },
-      footer: {
-        type: 'box',
-        layout: 'horizontal',
-        spacing: 'sm',
-        contents: [
-          { type: 'button', style: 'primary', color: '#0F766E', height: 'sm', flex: 1, action: { type: 'postback', label: '我是學生', data: 'action=claim_role&role=student' } },
-          { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '我是教練', data: 'action=claim_role&role=trainer' } }
-        ]
-      }
-    }
-  };
-}
-
 function getTodayPendingSchedules(groupId) {
   const todayStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd');
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
@@ -452,97 +597,191 @@ function getTodayPendingSchedules(groupId) {
 }
 
 function buildHubCard(groupId, userId, status) {
+  const user = getUser(groupId, userId) || { role: 'pending', isGroupAdmin: false };
+  const role = user.role || 'pending';
+  const isGroupAdmin = Boolean(user.isGroupAdmin);
+  const caps = resolveUserCapabilities(role, isGroupAdmin, isSystemAdmin(userId), isTestGroup(groupId));
+  const groupName = safeFlexText(getGroupDisplayName(groupId, false), '訓練群組');
+  const roleLabel = formatRoleBadgeText(role, isGroupAdmin);
+  const userGroups = getUserActiveGroups(userId);
+  const hasMultiGroups = userGroups.length > 1;
+
   const headerContents = [
-    { type: 'text', text: '🎛️ 課程管理面板', weight: 'bold', color: '#FFFFFF', size: 'md' }
+    { type: 'text', text: safeFlexText('📍 ' + groupName, '📍 訓練群組'), weight: 'bold', color: '#FFFFFF', size: 'md', wrap: true },
+    { type: 'text', text: safeFlexText('身分：' + roleLabel, '身分：待指派'), size: 'xs', color: '#CBD5E1', margin: 'xs', wrap: true }
   ];
   if (status && status.text) {
-    headerContents.push({ type: 'text', text: safeFlexText(status.text, '-'), size: 'xs', color: '#CBD5E1', wrap: true, margin: 'xs' });
+    headerContents.push({ type: 'text', text: safeFlexText(status.text, '-'), size: 'xs', color: '#FDE68A', wrap: true, margin: 'xs' });
   }
 
   const liffCalUrl = buildLiffCalendarUrl(groupId);
-  const calendarBtn = liffCalUrl
-    ? {
-      type: 'button',
-      style: 'primary',
-      color: '#0369A1',
-      height: 'sm',
-      flex: 1,
-      action: { type: 'uri', label: '📅 月曆', uri: liffCalUrl }
-    }
-    : {
-      type: 'button',
-      style: 'primary',
-      color: '#0369A1',
-      height: 'sm',
-      flex: 1,
-      action: { type: 'postback', label: '📅 月曆', data: 'action=open_calendar&view=calendar' }
-    };
-
+  const liffMembersUrl = buildLiffCalendarUrl(groupId, 'members') || liffCalUrl;
   const footerRows = [];
+  let bodyBox = null;
 
-  // 若今日有尚未扣款的已排定課程，在面板最上方提供「下課選專項扣課」入口
-  const todayPending = getTodayPendingSchedules(groupId);
-  todayPending.slice(0, 2).forEach(slot => {
-    footerRows.push({
-      type: 'button',
-      style: 'primary',
-      color: '#D97706',
-      height: 'sm',
-      action: {
-        type: 'postback',
-        label: `✅ 今日 ${padHour(slot.hour)} 下課扣課`,
-        data: `action=today_deduct_menu&sched_id=${encodeURIComponent(slot.scheduleId)}`
-      }
-    });
-  });
-
-  footerRows.push({
-    type: 'box',
-    layout: 'horizontal',
-    spacing: 'sm',
-    contents: [
-      { type: 'button', style: 'primary', color: '#0F766E', height: 'sm', flex: 1, action: { type: 'postback', label: '📊 堂數', data: 'action=sub_status' } },
-      { type: 'button', style: 'primary', color: '#0F766E', height: 'sm', flex: 1, action: { type: 'postback', label: '📋 排課', data: 'action=sub_schedule_overview' } }
-    ]
-  });
-
-  footerRows.push({
-    type: 'box',
-    layout: 'horizontal',
-    spacing: 'sm',
-    contents: [
-      { type: 'button', style: 'primary', color: '#1E293B', height: 'sm', flex: 1, action: { type: 'postback', label: '🔢 增減', data: 'action=sub_adjust' } },
-      calendarBtn
-    ]
-  });
-
-  footerRows.push({
-    type: 'button',
-    style: 'secondary',
-    height: 'sm',
-    action: { type: 'postback', label: '⚙️ 設定', data: 'action=sub_settings' }
-  });
-
-  return {
-    type: 'flex',
-    altText: '課程管理面板',
-    contents: {
-      type: 'bubble',
-      header: {
-        type: 'box',
-        layout: 'vertical',
-        backgroundColor: '#1E293B',
-        paddingAll: '12px',
-        contents: headerContents
-      },
-      footer: {
+  if (role === 'pending') {
+    if (!caps.canManageMembers) {
+      bodyBox = {
         type: 'box',
         layout: 'vertical',
         spacing: 'sm',
-        paddingAll: '12px',
-        contents: footerRows
+        paddingAll: '14px',
+        contents: [
+          {
+            type: 'text',
+            text: `⏳ 您已加入「${groupName}」，請等待群組管理員為您指派學生或教練身分。`,
+            size: 'xs',
+            color: '#475569',
+            wrap: true
+          }
+        ]
+      };
+      if (hasMultiGroups) {
+        footerRows.push({
+          type: 'button',
+          style: 'secondary',
+          height: 'sm',
+          action: { type: 'postback', label: '🔀 切換群組', data: 'action=select_group_prompt' }
+        });
+      } else {
+        footerRows.push({
+          type: 'button',
+          style: 'secondary',
+          height: 'sm',
+          action: { type: 'postback', label: '🔄 重新確認身分', data: 'action=panel_hub' }
+        });
+      }
+    } else {
+      bodyBox = {
+        type: 'box',
+        layout: 'vertical',
+        spacing: 'sm',
+        paddingAll: '14px',
+        contents: [
+          {
+            type: 'text',
+            text: '👑 您是群組管理員，目前尚未指派個人功能角色。請點擊下方「👥 成員管理」為自己與成員分配學生或教練身分。',
+            size: 'xs',
+            color: '#334155',
+            wrap: true
+          }
+        ]
+      };
+      footerRows.push(
+        liffMembersUrl
+          ? { type: 'button', style: 'primary', color: '#0369A1', height: 'sm', action: { type: 'uri', label: '👥 成員管理', uri: liffMembersUrl } }
+          : { type: 'button', style: 'primary', color: '#0369A1', height: 'sm', action: { type: 'postback', label: '👥 成員管理', data: 'action=open_calendar&view=members' } }
+      );
+      if (hasMultiGroups) {
+        footerRows.push({
+          type: 'button',
+          style: 'secondary',
+          height: 'sm',
+          action: { type: 'postback', label: '🔀 切換群組', data: 'action=select_group_prompt' }
+        });
       }
     }
+  } else {
+    // 學生帳務功能：今日下課扣課、堂數、增減
+    if (caps.canManageLedger) {
+      const todayPending = getTodayPendingSchedules(groupId);
+      todayPending.slice(0, 2).forEach(slot => {
+        footerRows.push({
+          type: 'button',
+          style: 'primary',
+          color: '#D97706',
+          height: 'sm',
+          action: {
+            type: 'postback',
+            label: `✅ 今日 ${padHour(slot.hour)} 下課扣課`,
+            data: `action=today_deduct_menu&sched_id=${encodeURIComponent(slot.scheduleId)}`
+          }
+        });
+      });
+
+      footerRows.push({
+        type: 'box',
+        layout: 'horizontal',
+        spacing: 'sm',
+        contents: [
+          { type: 'button', style: 'primary', color: '#0F766E', height: 'sm', flex: 1, action: { type: 'postback', label: '📊 堂數', data: 'action=sub_status' } },
+          { type: 'button', style: 'primary', color: '#1E293B', height: 'sm', flex: 1, action: { type: 'postback', label: '🔢 增減', data: 'action=sub_adjust' } }
+        ]
+      });
+    }
+
+    // 排課與月曆（學生與教練皆可用）
+    if (caps.canExportSchedule) {
+      const calendarBtn = liffCalUrl
+        ? { type: 'button', style: 'primary', color: '#0369A1', height: 'sm', flex: 1, action: { type: 'uri', label: '📅 月曆', uri: liffCalUrl } }
+        : { type: 'button', style: 'primary', color: '#0369A1', height: 'sm', flex: 1, action: { type: 'postback', label: '📅 月曆', data: 'action=open_calendar&view=calendar' } };
+
+      footerRows.push({
+        type: 'box',
+        layout: 'horizontal',
+        spacing: 'sm',
+        contents: [
+          { type: 'button', style: 'primary', color: '#0F766E', height: 'sm', flex: 1, action: { type: 'postback', label: '📋 排課', data: 'action=sub_schedule_overview' } },
+          calendarBtn
+        ]
+      });
+    }
+
+    // 群組管理員／系統管理員：成員管理入口
+    if (caps.canManageMembers) {
+      footerRows.push(
+        liffMembersUrl
+          ? { type: 'button', style: 'primary', color: '#4F46E5', height: 'sm', action: { type: 'uri', label: '👥 成員管理', uri: liffMembersUrl } }
+          : { type: 'button', style: 'primary', color: '#4F46E5', height: 'sm', action: { type: 'postback', label: '👥 成員管理', data: 'action=open_calendar&view=members' } }
+      );
+    }
+
+    // 設定按鈕（僅對學生或教練顯示）
+    if (caps.canManageLedger || caps.canExportSchedule) {
+      footerRows.push({
+        type: 'button',
+        style: 'secondary',
+        height: 'sm',
+        action: { type: 'postback', label: '⚙️ 設定', data: 'action=sub_settings' }
+      });
+    }
+
+    // 多群組使用者底部固定顯示切換群組
+    if (hasMultiGroups) {
+      footerRows.push({
+        type: 'button',
+        style: 'secondary',
+        height: 'sm',
+        action: { type: 'postback', label: '🔀 切換群組', data: 'action=select_group_prompt' }
+      });
+    }
+  }
+
+  const bubble = {
+    type: 'bubble',
+    header: {
+      type: 'box',
+      layout: 'vertical',
+      backgroundColor: '#1E293B',
+      paddingAll: '12px',
+      contents: headerContents
+    },
+    footer: {
+      type: 'box',
+      layout: 'vertical',
+      spacing: 'sm',
+      paddingAll: '12px',
+      contents: footerRows
+    }
+  };
+  if (bodyBox) {
+    bubble.body = bodyBox;
+  }
+
+  return {
+    type: 'flex',
+    altText: `課程管理面板｜${groupName}`,
+    contents: bubble
   };
 }
 
@@ -792,7 +1031,8 @@ function buildAdjustSubPanel(groupId, status) {
   };
 }
 
-function buildSettingsSubPanel(status) {
+function buildSettingsSubPanel(status, caps) {
+  const effectiveCaps = caps || { canManageLedger: false, canResetGroupData: false, canExportSchedule: true };
   const headerContents = [
     { type: 'text', text: '⚙️ 系統設定', weight: 'bold', color: '#FFFFFF', size: 'md' }
   ];
@@ -814,6 +1054,48 @@ function buildSettingsSubPanel(status) {
     headerContents.push(statusRow);
   }
 
+  const bodyRows = [];
+  if (effectiveCaps.canManageLedger) {
+    bodyRows.push({
+      type: 'box',
+      layout: 'horizontal',
+      spacing: 'sm',
+      contents: [
+        { type: 'button', style: 'primary', color: '#0F766E', height: 'sm', flex: 1, action: { type: 'postback', label: '新增專項', data: 'action=add_course_prompt' } },
+        { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '歷史明細', data: 'action=history' } }
+      ]
+    });
+    const secondRow = [
+      { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '一鍵測試', data: 'action=demo_seed' } }
+    ];
+    if (effectiveCaps.canResetGroupData) {
+      secondRow.push({ type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '一鍵清空', data: 'action=reset_ask' } });
+    }
+    bodyRows.push({
+      type: 'box',
+      layout: 'horizontal',
+      spacing: 'sm',
+      contents: secondRow
+    });
+  } else if (effectiveCaps.canResetGroupData) {
+    bodyRows.push({
+      type: 'button',
+      style: 'secondary',
+      height: 'sm',
+      action: { type: 'postback', label: '一鍵清空', data: 'action=reset_ask' }
+    });
+  }
+
+  bodyRows.push({
+    type: 'box',
+    layout: 'horizontal',
+    spacing: 'sm',
+    contents: [
+      { type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '🔀 切換群組', data: 'action=select_group_prompt' } },
+      { type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '🏠 主選單', data: 'action=panel_hub' } }
+    ]
+  });
+
   return {
     type: 'flex',
     altText: '系統設定',
@@ -831,47 +1113,23 @@ function buildSettingsSubPanel(status) {
         layout: 'vertical',
         spacing: 'sm',
         paddingAll: '12px',
-        contents: [
-          {
-            type: 'box',
-            layout: 'horizontal',
-            spacing: 'sm',
-            contents: [
-              { type: 'button', style: 'primary', color: '#0F766E', height: 'sm', flex: 1, action: { type: 'postback', label: '新增專項', data: 'action=add_course_prompt' } },
-              { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '歷史明細', data: 'action=history' } }
-            ]
-          },
-          {
-            type: 'box',
-            layout: 'horizontal',
-            spacing: 'sm',
-            contents: [
-              { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '一鍵測試', data: 'action=demo_seed' } },
-              { type: 'button', style: 'secondary', height: 'sm', flex: 1, action: { type: 'postback', label: '一鍵清空', data: 'action=reset_ask' } }
-            ]
-          },
-          {
-            type: 'box',
-            layout: 'horizontal',
-            spacing: 'sm',
-            contents: [
-              { type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '重新認領身分', data: 'action=reclaim_prompt' } },
-              { type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '切換群組', data: 'action=select_group_prompt' } }
-            ]
-          }
-        ]
+        contents: bodyRows
       },
-      footer: buildSubPanelNav('settings')
+      footer: buildSubPanelNav('settings', effectiveCaps)
     }
   };
 }
 
-function buildSubPanelNav(currentTab) {
+function buildSubPanelNav(currentTab, caps) {
+  const showLedger = caps ? Boolean(caps.canManageLedger) : true;
   const buttons = [];
-  if (currentTab !== 'status') buttons.push({ type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '堂數', data: 'action=sub_status' } });
+  if (showLedger && currentTab !== 'status') buttons.push({ type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '堂數', data: 'action=sub_status' } });
   buttons.push({ type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '排課', data: 'action=sub_schedule_overview' } });
-  if (currentTab !== 'adjust') buttons.push({ type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '增減', data: 'action=sub_adjust' } });
+  if (showLedger && currentTab !== 'adjust') buttons.push({ type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '增減', data: 'action=sub_adjust' } });
   if (currentTab !== 'settings') buttons.push({ type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '設定', data: 'action=sub_settings' } });
+  if (buttons.length < 2) {
+    buttons.push({ type: 'button', style: 'link', height: 'sm', flex: 1, action: { type: 'postback', label: '主選單', data: 'action=panel_hub' } });
+  }
 
   return {
     type: 'box',

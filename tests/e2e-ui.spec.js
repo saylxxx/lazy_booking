@@ -2,14 +2,19 @@ const { test, expect } = require('@playwright/test');
 
 const MOCK_API_URL = 'http://127.0.0.1:4173/__mock_gas_api__';
 const MOCK_GROUP_ID = 'MOCK_GROUP_E2E';
+const MOCK_GROUP_NAME = '週二拳擊重訓訓練群組';
+const MOCK_GROUP_ID_2 = 'MOCK_GROUP_E2E_B';
+const MOCK_GROUP_NAME_2 = '週末核心伸展與放鬆進階班';
 
-function buildCapabilities(role, isAdmin, isTestGroup = false) {
+function buildCapabilities(role, isGroupAdmin = false, isAdmin = false, isTestGroup = false) {
   return {
     canManageSchedule: role === 'student',
     canBookSlots: role === 'trainer',
     canSetEmoji: role === 'trainer',
-    canExportSchedule: Boolean(role),
+    canExportSchedule: role === 'student' || role === 'trainer',
     canManageLedger: role === 'student',
+    canManageMembers: Boolean(isGroupAdmin || isAdmin),
+    canSyncGroupInfo: Boolean(isGroupAdmin || isAdmin),
     canPreviewTrainerView: Boolean(isAdmin),
     canUseTestTools: Boolean(isAdmin && isTestGroup),
     canResetGroupData: Boolean(isAdmin)
@@ -22,7 +27,8 @@ const MOCK_TRAINER = {
   role: 'trainer',
   avatarEmoji: '🧚‍♀️',
   isAdmin: false,
-  capabilities: buildCapabilities('trainer', false, false)
+  isGroupAdmin: false,
+  capabilities: buildCapabilities('trainer', false, false, false)
 };
 
 const MOCK_REGULAR_STUDENT = {
@@ -31,7 +37,8 @@ const MOCK_REGULAR_STUDENT = {
   role: 'student',
   avatarEmoji: '',
   isAdmin: false,
-  capabilities: buildCapabilities('student', false, false)
+  isGroupAdmin: false,
+  capabilities: buildCapabilities('student', false, false, false)
 };
 
 const MOCK_ADMIN_STUDENT = {
@@ -40,7 +47,28 @@ const MOCK_ADMIN_STUDENT = {
   role: 'student',
   avatarEmoji: '',
   isAdmin: true,
-  capabilities: buildCapabilities('student', true, false)
+  isGroupAdmin: true,
+  capabilities: buildCapabilities('student', true, true, false)
+};
+
+const MOCK_PENDING_MEMBER = {
+  userId: 'U_MOCK_PENDING_1',
+  displayName: '新加入學員',
+  role: 'pending',
+  avatarEmoji: '',
+  isAdmin: false,
+  isGroupAdmin: false,
+  capabilities: buildCapabilities('pending', false, false, false)
+};
+
+const MOCK_PENDING_GROUP_ADMIN = {
+  userId: 'U_MOCK_FOUNDER_1',
+  displayName: '創群管理員',
+  role: 'pending',
+  avatarEmoji: '',
+  isAdmin: false,
+  isGroupAdmin: true,
+  capabilities: buildCapabilities('pending', true, false, false)
 };
 
 function buildMonthDates(year, month) {
@@ -56,21 +84,26 @@ function createBaseMonthData(overrides = {}) {
   const monthStr = overrides.monthStr || '2026-12';
   const [y, m] = monthStr.split('-').map(Number);
   const currentUser = overrides.currentUser || MOCK_TRAINER;
+  const groupName = overrides.groupName || MOCK_GROUP_NAME;
+  const groups = overrides.groups || [
+    {
+      groupId: MOCK_GROUP_ID,
+      groupName: groupName,
+      role: currentUser.role,
+      isGroupAdmin: Boolean(currentUser.isGroupAdmin),
+      emoji: currentUser.avatarEmoji || '',
+      displayName: currentUser.displayName
+    }
+  ];
   return {
-    activeGroupId: MOCK_GROUP_ID,
-    groups: [
-      {
-        groupId: MOCK_GROUP_ID,
-        groupName: '測試訓練群組',
-        role: currentUser.role,
-        emoji: currentUser.avatarEmoji || '',
-        displayName: currentUser.displayName
-      }
-    ],
+    ok: true,
+    activeGroupId: overrides.activeGroupId || MOCK_GROUP_ID,
+    groupName: groupName,
+    groups: groups,
     currentUser: currentUser,
     user: Object.assign({}, currentUser),
-    hasStudent: true,
-    trainers: [MOCK_TRAINER],
+    hasStudent: overrides.hasStudent !== undefined ? overrides.hasStudent : true,
+    trainers: overrides.trainers || [MOCK_TRAINER],
     config: {
       startHour: 9,
       endHour: 22,
@@ -80,7 +113,7 @@ function createBaseMonthData(overrides = {}) {
     monthStr: monthStr,
     monthDates: buildMonthDates(y, m),
     weeklyLimits: {},
-    slots: overrides.slots || {
+    slots: overrides.slots !== undefined ? overrides.slots : {
       '2026-12-10_10': {
         scheduleId: 'SC_MOCK_A',
         date: '2026-12-10',
@@ -137,7 +170,7 @@ async function setupMockLiffAndConfig(page) {
 function wrapApiSuccess(data) {
   return {
     ok: true,
-    activeGroupId: MOCK_GROUP_ID,
+    activeGroupId: (data && data.activeGroupId) || MOCK_GROUP_ID,
     groups: data && data.groups ? data.groups : [],
     data: data
   };
@@ -169,8 +202,9 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await expect(page.locator('#loading')).toBeHidden();
     await expect(page.locator('#roleBadge')).toContainText('教練｜🧚‍♀️');
 
-    // 右上角視角預覽按鈕、學生控制列、底部儲存列、設定與匯入按鈕皆不可見
+    // 右上角視角預覽按鈕、成員按鈕、學生控制列、底部儲存列、設定與匯入按鈕皆不可見
     await expect(page.locator('#btnRolePreview')).toBeHidden();
+    await expect(page.locator('#btnMembers')).toBeHidden();
     await expect(page.locator('#studentControls')).toBeHidden();
     await expect(page.locator('#studentBottomBar')).toBeHidden();
     await expect(page.locator('button[onclick="openSettingsModal()"]')).toBeHidden();
@@ -314,7 +348,6 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
 
       if (req.action === 'apiBookSlot' || req.action === 'bookSlot') {
         if (req.dateStr === '2026-12-10' && req.hour === 10) {
-          // 時段 A 延遲 800ms 後回傳 SLOT_CONFLICT
           await new Promise(resolve => setTimeout(resolve, 800));
           await route.fulfill({
             status: 200,
@@ -329,7 +362,6 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
           return;
         }
         if (req.dateStr === '2026-12-11' && req.hour === 14) {
-          // 時段 B 延遲 300ms 後成功
           await new Promise(resolve => setTimeout(resolve, 300));
           const updatedB = {
             scheduleId: 'SC_MOCK_B',
@@ -372,24 +404,20 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     const slotA = page.locator('[data-slot-key="2026-12-10_10"]');
     const slotB = page.locator('[data-slot-key="2026-12-11_14"]');
 
-    // 連續快速點擊時段 A 與時段 B
     await slotA.click();
     await slotB.click();
 
     await expect(slotA).toHaveClass(/booked/);
     await expect(slotB).toHaveClass(/booked/);
 
-    // B 先於 300ms 成功並解除 syncing
     await expect(slotB).not.toHaveClass(/is-syncing/, { timeout: 2500 });
     await expect(slotB).toHaveClass(/booked/);
 
-    // A 於 800ms 收到 SLOT_CONFLICT 後：僅回滾 A 並顯示錯誤 Toast，B 必須保持已預約狀態
     await expect(slotA).toHaveClass(/open/, { timeout: 3500 });
     await expect(slotA).not.toHaveClass(/booked/);
     await expect(page.locator('#toastEl')).toHaveClass(/show/);
     await expect(page.locator('#toastEl')).toContainText('此時段剛剛已被預約');
 
-    // 最終確認：即使背景靜默刷新結束後，B 仍維持已預約成功狀態
     await page.waitForTimeout(400);
     await expect(slotB).toHaveClass(/booked/);
     await expect(slotB).toHaveClass(/mine/);
@@ -442,19 +470,16 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await expect(page.locator('#loading')).toBeHidden();
     await expect(page.locator('#viewOverview')).toBeVisible();
 
-    // 初始載入完成後，絕不可呼叫 apiGetExportText
     expect(calledActions).toContain('apiGetMonthData');
     expect(calledActions).not.toContain('apiGetExportText');
     expect(calledActions).not.toContain('getExportText');
 
-    // 點擊「匯出文字」按鈕後才即時觸發 apiGetExportText
     await page.locator('#trainerControls button[onclick="openExportModal()"]').click();
     await expect(page.locator('#exportModalBg')).toBeVisible();
     await expect(page.locator('#exportTextarea')).toHaveValue(mockExportWithOpen);
     await expect(page.locator('#btnCopyExport')).toBeEnabled();
     expect(calledActions).toContain('apiGetExportText');
 
-    // 切換「僅已排定課程」分頁能正確切換顯示文字
     await page.click('#expTabBooked');
     await expect(page.locator('#exportTextarea')).toHaveValue(mockExportBookedOnly);
   });
@@ -484,15 +509,14 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await expect(page.locator('#loading')).toBeHidden();
     await expect(page.locator('#roleBadge')).toContainText('學生｜一般學生');
 
-    // 一般學生應可看到排課管理功能
     await expect(page.locator('#studentControls')).toBeVisible();
     await expect(page.locator('#studentBottomBar')).toBeVisible();
     await expect(page.locator('#studentControls button[onclick="openSettingsModal()"]')).toBeVisible();
     await expect(page.locator('#studentControls button[onclick="openImportModal()"]')).toBeVisible();
     await expect(page.locator('#studentControls button[onclick="openExportModal()"]')).toBeVisible();
 
-    // 一般非 Admin 學生嚴禁看到右上角「教練視角預覽」切換按鈕
     await expect(page.locator('#btnRolePreview')).toBeHidden();
+    await expect(page.locator('#btnMembers')).toBeHidden();
   });
 
   test('Case 6：Admin 學生顯示「教練視角預覽」按鈕且可正常點擊切換預覽狀態', async ({ page }) => {
@@ -519,24 +543,306 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await page.goto('/index.html');
     await expect(page.locator('#loading')).toBeHidden();
     await expect(page.locator('#roleBadge')).toContainText('學生｜管理員學生');
+    await expect(page.locator('#roleBadge')).toContainText('👑');
 
-    // Admin 學生應顯示右上角「教練視角預覽」按鈕
     const previewBtn = page.locator('#btnRolePreview');
     await expect(previewBtn).toBeVisible();
     await expect(previewBtn).toContainText('教練視角');
+    await expect(page.locator('#btnMembers')).toBeVisible();
     await expect(page.locator('#studentControls')).toBeVisible();
 
-    // 點擊切換至教練預覽模式
     await previewBtn.click();
     await expect(page.locator('#roleBadge')).toContainText('教練預覽｜管理員學生');
     await expect(previewBtn).toContainText('回學生編輯');
     await expect(page.locator('#studentControls')).toBeHidden();
     await expect(page.locator('#trainerControls')).toBeVisible();
 
-    // 再次點擊切回學生編輯模式
     await previewBtn.click();
     await expect(page.locator('#roleBadge')).toContainText('學生｜管理員學生');
     await expect(previewBtn).toContainText('教練視角');
     await expect(page.locator('#studentControls')).toBeVisible();
+  });
+
+  test('Case 7：群組真實名稱與多群組選擇器完整顯示（無截斷或 hash 尾碼）', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    const multiGroups = [
+      {
+        groupId: MOCK_GROUP_ID,
+        groupName: MOCK_GROUP_NAME,
+        role: 'student',
+        isGroupAdmin: true,
+        emoji: '',
+        displayName: MOCK_ADMIN_STUDENT.displayName
+      },
+      {
+        groupId: MOCK_GROUP_ID_2,
+        groupName: MOCK_GROUP_NAME_2,
+        role: 'trainer',
+        isGroupAdmin: false,
+        emoji: '🐯',
+        displayName: MOCK_ADMIN_STUDENT.displayName
+      }
+    ];
+    const monthData = createBaseMonthData({
+      currentUser: MOCK_ADMIN_STUDENT,
+      groupName: MOCK_GROUP_NAME,
+      groups: multiGroups
+    });
+
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(monthData))
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    await page.goto('/index.html');
+    await expect(page.locator('#loading')).toBeHidden();
+
+    // 頂部副標完整顯示真實群組名稱，不可出現末 4 碼雜湊格式
+    await expect(page.locator('#groupNameSubtitle')).toBeVisible();
+    await expect(page.locator('#groupNameSubtitle')).toContainText(MOCK_GROUP_NAME);
+    await expect(page.locator('#groupNameSubtitle')).not.toContainText('訓練群組 (');
+
+    // 點擊多群組切換按鈕，確認卡片清單完整顯示所有群組真實名稱與身分標籤
+    await expect(page.locator('#btnSwitchGroup')).toBeVisible();
+    await page.click('#btnSwitchGroup');
+    await expect(page.locator('#groupSelectModalBg')).toBeVisible();
+    await expect(page.locator('#groupSelectList')).toContainText(MOCK_GROUP_NAME);
+    await expect(page.locator('#groupSelectList')).toContainText('🎓 學生・👑 群管');
+    await expect(page.locator('#groupSelectList')).toContainText(MOCK_GROUP_NAME_2);
+    await expect(page.locator('#groupSelectList')).toContainText('🏋️ 教練');
+  });
+
+  test('Case 8：pending 一般成員專屬降級畫面（隱藏月曆、排課與成員管理按鈕）', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    const monthData = createBaseMonthData({
+      currentUser: MOCK_PENDING_MEMBER,
+      groupName: MOCK_GROUP_NAME,
+      slots: {},
+      hasStudent: true
+    });
+
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(monthData))
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    await page.goto('/index.html');
+    await expect(page.locator('#loading')).toBeHidden();
+
+    // 顯示待指派降級狀態卡與真實群組名稱
+    await expect(page.locator('#roleBadge')).toContainText('待指派｜新加入學員');
+    await expect(page.locator('#pendingView')).toBeVisible();
+    await expect(page.locator('#pendingMessage')).toContainText(MOCK_GROUP_NAME);
+    await expect(page.locator('#pendingMessage')).toContainText('請等待群組管理員為您指派學生或教練身分');
+
+    // 隱藏月曆、分頁、控制列與成員管理按鈕
+    await expect(page.locator('#btnMembers')).toBeHidden();
+    await expect(page.locator('#btnPendingManageMembers')).toBeHidden();
+    await expect(page.locator('#topbarTabs')).toBeHidden();
+    await expect(page.locator('#topbarMonthNav')).toBeHidden();
+    await expect(page.locator('#viewCalendar')).toBeHidden();
+    await expect(page.locator('#viewOverview')).toBeHidden();
+    await expect(page.locator('#studentControls')).toBeHidden();
+    await expect(page.locator('#trainerControls')).toBeHidden();
+    await expect(page.locator('#studentBottomBar')).toBeHidden();
+  });
+
+  test('Case 9：剛登記群組的 pending + 群管於成員管理 Modal 批次指派身分與防連點鎖定', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    let founderPromoted = false;
+    let capturedBatchReq = null;
+
+    const initialMembers = [
+      {
+        userId: MOCK_PENDING_GROUP_ADMIN.userId,
+        displayName: MOCK_PENDING_GROUP_ADMIN.displayName,
+        role: 'pending',
+        isGroupAdmin: true,
+        avatarEmoji: '',
+        status: 'active'
+      },
+      {
+        userId: 'U_MOCK_NEW_COACH',
+        displayName: '新教練小明',
+        role: 'pending',
+        isGroupAdmin: false,
+        avatarEmoji: '',
+        status: 'active'
+      }
+    ];
+
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        const curUser = founderPromoted
+          ? {
+            userId: MOCK_PENDING_GROUP_ADMIN.userId,
+            displayName: MOCK_PENDING_GROUP_ADMIN.displayName,
+            role: 'student',
+            avatarEmoji: '',
+            isAdmin: false,
+            isGroupAdmin: true,
+            capabilities: buildCapabilities('student', true, false, false)
+          }
+          : MOCK_PENDING_GROUP_ADMIN;
+        const payload = createBaseMonthData({
+          currentUser: curUser,
+          groupName: MOCK_GROUP_NAME,
+          hasStudent: founderPromoted,
+          slots: founderPromoted ? undefined : {}
+        });
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(payload))
+        });
+        return;
+      }
+
+      if (req.action === 'apiGetGroupMembers' || req.action === 'getGroupMembers') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess({
+            ok: true,
+            groupId: MOCK_GROUP_ID,
+            groupName: MOCK_GROUP_NAME,
+            members: initialMembers
+          }))
+        });
+        return;
+      }
+
+      if (req.action === 'apiBatchUpdateGroupMembers' || req.action === 'batchUpdateGroupMembers') {
+        capturedBatchReq = req;
+        await new Promise(resolve => setTimeout(resolve, 450));
+        founderPromoted = true;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess({
+            ok: true,
+            updatedCount: (req.updates || []).length,
+            groupId: MOCK_GROUP_ID,
+            groupName: MOCK_GROUP_NAME,
+            members: [
+              { userId: MOCK_PENDING_GROUP_ADMIN.userId, displayName: MOCK_PENDING_GROUP_ADMIN.displayName, role: 'student', isGroupAdmin: true, avatarEmoji: '', status: 'active' },
+              { userId: 'U_MOCK_NEW_COACH', displayName: '新教練小明', role: 'trainer', isGroupAdmin: true, avatarEmoji: '', status: 'active' }
+            ]
+          }))
+        });
+        return;
+      }
+
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    await page.goto('/index.html');
+    await expect(page.locator('#loading')).toBeHidden();
+
+    // 創群管理員為 pending + isGroupAdmin，看到初始化引導與「立即設定成員身分」按鈕
+    await expect(page.locator('#pendingView')).toBeVisible();
+    await expect(page.locator('#btnMembers')).toBeVisible();
+    await expect(page.locator('#btnPendingManageMembers')).toBeVisible();
+    await expect(page.locator('#roleBadge')).toContainText('待指派｜創群管理員 👑');
+
+    // 點擊開啟成員管理 Modal
+    await page.click('#btnPendingManageMembers');
+    await expect(page.locator('#membersModalBg')).toBeVisible();
+    await expect(page.locator('#membersGroupName')).toHaveText(MOCK_GROUP_NAME);
+
+    // 調整兩位成員角色與群管核取方塊
+    await page.selectOption(`.member-role-select[data-user-id="${MOCK_PENDING_GROUP_ADMIN.userId}"]`, 'student');
+    await page.selectOption('.member-role-select[data-user-id="U_MOCK_NEW_COACH"]', 'trainer');
+    await page.check('.member-admin-checkbox[data-user-id="U_MOCK_NEW_COACH"]');
+
+    // 點擊儲存變更 -> 按鈕立即鎖定防連點並顯示「儲存中...」
+    const saveBtn = page.locator('#btnSaveMembers');
+    await saveBtn.click();
+    await expect(saveBtn).toBeDisabled();
+    await expect(saveBtn).toHaveText('儲存中...');
+
+    // 儲存完成後顯示 Toast 並自動刷新為學生排課介面
+    await expect(page.locator('#membersModalBg')).toBeHidden({ timeout: 4000 });
+    await expect(page.locator('#toastEl')).toContainText('已更新 2 位成員身分');
+    await expect(page.locator('#pendingView')).toBeHidden();
+    await expect(page.locator('#studentControls')).toBeVisible();
+    await expect(page.locator('#roleBadge')).toContainText('學生｜創群管理員 👑');
+
+    // 驗證送出 Payload 結構與唯一 reqId
+    expect(capturedBatchReq).not.toBeNull();
+    expect(capturedBatchReq.action).toBe('apiBatchUpdateGroupMembers');
+    expect(typeof capturedBatchReq.reqId).toBe('string');
+    expect(capturedBatchReq.reqId.length).toBeGreaterThan(5);
+    expect(capturedBatchReq.updates).toEqual([
+      { userId: MOCK_PENDING_GROUP_ADMIN.userId, role: 'student', isGroupAdmin: true },
+      { userId: 'U_MOCK_NEW_COACH', role: 'trainer', isGroupAdmin: true }
+    ]);
+  });
+
+  test('Case 10：非群管權限隔離（一般 student 與一般 trainer 皆不渲染「👥 成員」按鈕）', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    let currentMockUser = MOCK_REGULAR_STUDENT;
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(createBaseMonthData({ currentUser: currentMockUser })))
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    // 1. 一般 student（canManageMembers: false）
+    await page.goto('/index.html');
+    await expect(page.locator('#loading')).toBeHidden();
+    await expect(page.locator('#studentControls')).toBeVisible();
+    await expect(page.locator('#btnMembers')).toBeHidden();
+
+    // 2. 一般 trainer（canManageMembers: false）
+    currentMockUser = MOCK_TRAINER;
+    await page.reload();
+    await expect(page.locator('#loading')).toBeHidden();
+    await expect(page.locator('#trainerControls')).toBeVisible();
+    await expect(page.locator('#btnMembers')).toBeHidden();
   });
 });

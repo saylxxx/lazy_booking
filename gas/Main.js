@@ -4,7 +4,8 @@
 function doGet(e) {
   const params = (e && e.parameter) || {};
   const groupId = params.groupId || '';
-  const liffUrl = buildLiffCalendarUrl(groupId);
+  const openTab = params.openTab || '';
+  const liffUrl = buildLiffCalendarUrl(groupId, openTab);
   const safeHref = liffUrl ? liffUrl.replace(/"/g, '&quot;') : '';
 
   const actionHtml = safeHref
@@ -114,13 +115,28 @@ function handleCalendarApiPost(payload) {
       });
     }
 
-    const grpRes = resolveActiveGroupForUser(verifiedUserId, payload.groupId || '');
+    const requestedGroupId = String(payload.groupId || '').trim();
+    const resolvedDisplayName = payload._verifiedName || payload.displayName || '';
+
+    // LIFF 進入自動靜默報到：若帶入已登記的 groupId 且該使用者尚未建檔（或為 left），靜默入列為 pending
+    if (requestedGroupId && isGroupRegistered(requestedGroupId)) {
+      const existingMember = getUser(requestedGroupId, verifiedUserId);
+      if (!existingMember || existingMember.status !== 'active') {
+        const memberName = resolvedDisplayName || fetchGroupMemberName(requestedGroupId, verifiedUserId);
+        const finalName = (memberName && memberName !== '群組成員')
+          ? memberName
+          : ((existingMember && existingMember.displayName) || '群組成員');
+        upsertUser(requestedGroupId, verifiedUserId, finalName, 'pending', 'active', false, false);
+      }
+    }
+
+    const grpRes = resolveActiveGroupForUser(verifiedUserId, requestedGroupId);
     if (grpRes.status === 'NO_GROUP') {
       return jsonResponse({
         ok: false,
         errorCode: 'NO_GROUP',
-        message: '請先在 LINE 群組中啟用機器人',
-        error: '請先在 LINE 群組中啟用機器人'
+        message: '請先在 LINE 群組中啟用機器人並完成登記或成員報到',
+        error: '請先在 LINE 群組中啟用機器人並完成登記或成員報到'
       });
     }
     if (grpRes.status === 'NEED_SELECT') {
@@ -132,7 +148,6 @@ function handleCalendarApiPost(payload) {
     }
 
     const resolvedGroupId = grpRes.groupId;
-    const resolvedDisplayName = payload._verifiedName || payload.displayName || '';
 
     // 寫入型請求的冪等防重複檢查（避免 Timeout 重試導致重複寫入）
     const writeActions = [
@@ -142,7 +157,9 @@ function handleCalendarApiPost(payload) {
       'bookSlot', 'apiBookSlot',
       'cancelOrReschedule', 'apiCancelOrRescheduleSlot',
       'importScheduleText', 'apiImportScheduleText',
-      'undoScheduleAction', 'apiUndoScheduleAction'
+      'undoScheduleAction', 'apiUndoScheduleAction',
+      'batchUpdateGroupMembers', 'apiBatchUpdateGroupMembers',
+      'syncGroupName', 'apiSyncGroupName'
     ];
     if (payload.reqId && writeActions.includes(action)) {
       const cachedResp = CacheService.getScriptCache().get('req_' + payload.reqId);
@@ -195,6 +212,18 @@ function handleCalendarApiPost(payload) {
       case 'undoScheduleAction':
       case 'apiUndoScheduleAction':
         data = apiUndoScheduleAction(resolvedGroupId, verifiedUserId, payload.undoId, payload.monthStr);
+        break;
+      case 'getGroupMembers':
+      case 'apiGetGroupMembers':
+        data = apiGetGroupMembers(resolvedGroupId, verifiedUserId);
+        break;
+      case 'batchUpdateGroupMembers':
+      case 'apiBatchUpdateGroupMembers':
+        data = apiBatchUpdateGroupMembers(resolvedGroupId, verifiedUserId, payload.updates);
+        break;
+      case 'syncGroupName':
+      case 'apiSyncGroupName':
+        data = apiSyncGroupName(resolvedGroupId, verifiedUserId);
         break;
       default:
         throw new Error('未知的月曆操作：' + action);

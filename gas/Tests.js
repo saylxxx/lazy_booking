@@ -7,6 +7,7 @@ function runSelfTests() {
   const TEST_GID_2 = 'TEST_GROUP_SELF_CHECK_B';
   const SANDBOX_GID = '__E2E_SANDBOX__';
   const SANDBOX_SOLO_GID = '__E2E_SANDBOX_SOLO__';
+  const SANDBOX_REG_GID = '__E2E_SANDBOX_RBAC__';
   const STU_ID = 'U_TEST_STU';
   const TR1_ID = 'U_TEST_TR1';
   const TR2_ID = 'U_TEST_TR2';
@@ -16,6 +17,11 @@ function runSelfTests() {
   const SIM_T1 = '__SIM_T1__';
   const SIM_T2 = '__SIM_T2__';
   const SIM_ADMIN = '__SIM_ADMIN__';
+  const REG_OWNER = '__SIM_REG_OWNER__';
+  const REG_MEMBER_1 = '__SIM_REG_M1__';
+  const REG_MEMBER_2 = '__SIM_REG_M2__';
+  const REG_MEMBER_3 = '__SIM_REG_M3__';
+  const REG_PENDING = '__SIM_REG_PENDING__';
 
   const results = [];
 
@@ -57,6 +63,8 @@ function runSelfTests() {
   cleanupGroupData(TEST_GID);
   cleanupGroupData(TEST_GID_2);
   cleanupGroupData(SANDBOX_GID);
+  cleanupGroupData(SANDBOX_SOLO_GID);
+  cleanupGroupData(SANDBOX_REG_GID);
   clearUserPreferredGroup(MULTI_UID);
   clearUserPreferredGroup(NO_GRP_UID);
 
@@ -64,9 +72,9 @@ function runSelfTests() {
 
   try {
     ensureDefaultCourses(TEST_GID);
-    upsertUser(TEST_GID, STU_ID, '測試學生', 'student', 'active', true);
-    upsertUser(TEST_GID, TR1_ID, '測試教練A', 'trainer', 'active', true);
-    upsertUser(TEST_GID, TR2_ID, '測試教練B', 'trainer', 'active', true);
+    upsertUser(TEST_GID, STU_ID, '測試學生', 'student', 'active', true, true);
+    upsertUser(TEST_GID, TR1_ID, '測試教練A', 'trainer', 'active', true, false);
+    upsertUser(TEST_GID, TR2_ID, '測試教練B', 'trainer', 'active', true, false);
     apiSaveMyEmoji(TEST_GID, TR1_ID, '測試教練A', '🧚‍♀️', '2026-11');
     apiSaveMyEmoji(TEST_GID, TR2_ID, '測試教練B', '🐯', '2026-11');
 
@@ -164,11 +172,11 @@ function runSelfTests() {
       const res0 = resolveActiveGroupForUser(NO_GRP_UID);
       assert(res0.status === 'NO_GROUP', '9. 無群組使用者應回傳 NO_GROUP');
 
-      upsertUser(TEST_GID, MULTI_UID, '跨群測試教練', 'trainer', 'active', true);
+      upsertUser(TEST_GID, MULTI_UID, '跨群測試教練', 'trainer', 'active', true, false);
       const res1 = resolveActiveGroupForUser(MULTI_UID);
       assert(res1.status === 'OK' && res1.groupId === TEST_GID, '9. 單群組使用者應自動綁定唯一群組');
 
-      upsertUser(TEST_GID_2, MULTI_UID, '跨群測試教練', 'student', 'active', true);
+      upsertUser(TEST_GID_2, MULTI_UID, '跨群測試教練', 'student', 'active', true, true);
       clearUserPreferredGroup(MULTI_UID);
       const resMultiNoCache = resolveActiveGroupForUser(MULTI_UID);
       assert(resMultiNoCache.status === 'NEED_SELECT' && resMultiNoCache.groups.length === 2, '9. 多群組且無快取時應回傳 NEED_SELECT');
@@ -193,7 +201,8 @@ function runSelfTests() {
       const groupManageReplies = resolveGroupTextReply(TEST_GID, '管理');
       assert(groupManageReplies.length === 1 && groupManageReplies[0].type === 'flex', '10. 群組輸入「管理」應僅回傳 1 張 Flex 入口卡片');
       const portalJson = JSON.stringify(groupManageReplies[0]);
-      assert(portalJson.indexOf('課程排程與堂數小幫手') !== -1, '10. 群組入口卡標題應為「課程排程與堂數小幫手」');
+      assert(portalJson.indexOf('課程排程與堂數小幫手') !== -1, '10. 群組入口卡應含「課程排程與堂數小幫手」');
+      assert(portalJson.indexOf('member_checkin') !== -1, '10. 群組入口卡應含成員報到按鈕');
       assert(portalJson.indexOf('sub_adjust') === -1 && portalJson.indexOf('sub_status') === -1, '10. 群組回覆不可展開複雜操作面板');
 
       const groupNoiseReplies = resolveGroupTextReply(TEST_GID, '今天練背好累');
@@ -304,13 +313,13 @@ function runSelfTests() {
     });
 
     // ==========================================
-    // 獨立虛擬群組沙盒測試（Test 13～15：1 學生 + 2 教練）
+    // 獨立虛擬群組沙盒測試（Test 13～17：1 學生 + 2 教練）
     // ==========================================
     try {
       ensureDefaultCourses(SANDBOX_GID);
-      upsertUser(SANDBOX_GID, SIM_STU, '沙盒學生', 'student', 'active', true);
-      upsertUser(SANDBOX_GID, SIM_T1, '沙盒教練1', 'trainer', 'active', true);
-      upsertUser(SANDBOX_GID, SIM_T2, '沙盒教練2', 'trainer', 'active', true);
+      upsertUser(SANDBOX_GID, SIM_STU, '沙盒學生', 'student', 'active', true, false);
+      upsertUser(SANDBOX_GID, SIM_T1, '沙盒教練1', 'trainer', 'active', true, false);
+      upsertUser(SANDBOX_GID, SIM_T2, '沙盒教練2', 'trainer', 'active', true, false);
 
       // 測試 13：嚴格角色權限邊界攔截（教練不可修改設定、匯入或開放時段）
       runCase(13, '嚴格角色權限邊界攔截', () => {
@@ -389,22 +398,18 @@ function runSelfTests() {
         );
         assert(setupRes.ok === true, '15. 設定週上限為 1 堂並開放 2 個時段應成功');
 
-        // 預熱快取
         const warm1 = apiGetMonthData(SANDBOX_GID, SIM_STU, '沙盒學生', '2026-12', false);
         assert(warm1.slots['2026-12-14_10'].status === 'OPEN', '15. 12/14 10:00 應為 OPEN');
         assert(getCachedMonthPayload(SANDBOX_GID, '2026-12') !== null, '15. 查詢後應建立月快取');
 
-        // 教練 1 認領第 1 堂 -> 快取失效
         const book1 = apiBookSlot(SANDBOX_GID, SIM_T1, '沙盒教練1', '2026-12', '2026-12-14', 10, true);
         assert(book1.ok === true, '15. 認領第 1 堂應成功');
         assert(getCachedMonthPayload(SANDBOX_GID, '2026-12') === null, '15. 認領後月快取應失效');
 
-        // 嘗試認領同週第 2 堂 -> 應被週上限 1 堂攔截
         assertThrows(() => {
           apiBookSlot(SANDBOX_GID, SIM_T1, '沙盒教練1', '2026-12', '2026-12-15', 10, true);
         }, '15. 同週已達週上限 1 堂，認領第 2 堂必須攔截');
 
-        // 重新查詢預熱快取，並驗證改期觸發快取失效
         const afterBook = apiGetMonthData(SANDBOX_GID, SIM_T1, '沙盒教練1', '2026-12', false);
         assert(afterBook.slots['2026-12-14_10'].status === 'BOOKED', '15. 重新查詢應取得最新 BOOKED 狀態');
         assert(getCachedMonthPayload(SANDBOX_GID, '2026-12') !== null, '15. 重新查詢後應重建月快取');
@@ -416,14 +421,12 @@ function runSelfTests() {
         const afterResched = apiGetMonthData(SANDBOX_GID, SIM_STU, '沙盒學生', '2026-12', false);
         assert(afterResched.slots['2026-12-14_10'].status === 'OPEN' && afterResched.slots['2026-12-15_10'].status === 'BOOKED', '15. 改期後查詢應反映最新時段');
 
-        // 扣課 -> 快取失效並讀到最新 deductedTxId
         const schedId15 = afterResched.slots['2026-12-15_10'].scheduleId;
         markScheduleDeducted(SANDBOX_GID, schedId15, 'TX_SANDBOX_15');
         assert(getCachedMonthPayload(SANDBOX_GID, '2026-12') === null, '15. markScheduleDeducted 後月快取應失效');
         const afterDeduct = apiGetMonthData(SANDBOX_GID, SIM_STU, '沙盒學生', '2026-12', false);
         assert(afterDeduct.slots['2026-12-15_10'].deductedTxId === 'TX_SANDBOX_15', '15. 扣課後查詢應取得最新 deductedTxId');
 
-        // 取消預約 -> 快取失效並還原 OPEN
         const cancelRes = apiCancelOrRescheduleSlot(SANDBOX_GID, SIM_T1, '沙盒教練1', '2026-12', '2026-12-15', 10, null, null, true);
         assert(cancelRes.ok === true && cancelRes.updatedSlots[0].status === 'OPEN', '15. 取消預約應成功');
         assert(getCachedMonthPayload(SANDBOX_GID, '2026-12') === null, '15. 取消後月快取應失效');
@@ -431,7 +434,7 @@ function runSelfTests() {
         assert(afterCancel.slots['2026-12-15_10'].status === 'OPEN', '15. 取消後查詢應還原為 OPEN');
       });
 
-      // 測試 16 & 17：權限能力分層、快取防污染、單人測試替身與雙鎖防呆（使用暫時性虛擬 Script Properties，finally 必還原）
+      // 測試 16 & 17：權限能力分層、快取防污染、單人測試替身與雙鎖防呆
       const scriptProps = PropertiesService.getScriptProperties();
       const origAdminIds = scriptProps.getProperty('ADMIN_USER_IDS');
       const origTestGroupId = scriptProps.getProperty('TEST_GROUP_ID');
@@ -442,7 +445,7 @@ function runSelfTests() {
         scriptProps.setProperty('ADMIN_USER_IDS', mergedAdmins);
         scriptProps.setProperty('TEST_GROUP_ID', SANDBOX_SOLO_GID);
 
-        // 測試 16：能力映射、權限攔截與快取隔離測試
+        // 測試 16：能力映射（含舊版 3 參數相容）、權限攔截與快取隔離測試
         runCase(16, '能力映射、權限攔截與快取隔離', () => {
           const capStu = resolveUserCapabilities('student', false, false);
           assert(
@@ -451,55 +454,30 @@ function runSelfTests() {
             capStu.canSetEmoji === false &&
             capStu.canExportSchedule === true &&
             capStu.canManageLedger === true &&
+            capStu.canManageMembers === false &&
+            capStu.canSyncGroupInfo === false &&
             capStu.canPreviewTrainerView === false &&
             capStu.canUseTestTools === false &&
             capStu.canResetGroupData === false,
-            '16. 一般學生 8 個能力開關不符規格'
-          );
-
-          const capTrainer = resolveUserCapabilities('trainer', false, false);
-          assert(
-            capTrainer.canManageSchedule === false &&
-            capTrainer.canBookSlots === true &&
-            capTrainer.canSetEmoji === true &&
-            capTrainer.canExportSchedule === true &&
-            capTrainer.canManageLedger === false &&
-            capTrainer.canPreviewTrainerView === false &&
-            capTrainer.canUseTestTools === false &&
-            capTrainer.canResetGroupData === false,
-            '16. 一般教練 8 個能力開關不符規格'
+            '16. 一般學生 10 個能力開關不符規格'
           );
 
           const capAdminTest = resolveUserCapabilities('student', true, true);
           assert(
-            capAdminTest.canManageSchedule === true &&
-            capAdminTest.canBookSlots === false &&
-            capAdminTest.canSetEmoji === false &&
-            capAdminTest.canExportSchedule === true &&
-            capAdminTest.canManageLedger === true &&
+            capAdminTest.canManageMembers === true &&
+            capAdminTest.canSyncGroupInfo === true &&
             capAdminTest.canPreviewTrainerView === true &&
             capAdminTest.canUseTestTools === true &&
             capAdminTest.canResetGroupData === true,
-            '16. Admin 學生（測試群組）8 個能力開關不符規格'
+            '16. 舊版 3 參數 Admin 呼叫向下相容不符規格'
           );
 
-          const capAdminProd = resolveUserCapabilities('student', true, false);
-          assert(
-            capAdminProd.canManageSchedule === true &&
-            capAdminProd.canPreviewTrainerView === true &&
-            capAdminProd.canResetGroupData === true &&
-            capAdminProd.canUseTestTools === false,
-            '16. Admin 學生（正式群組）canUseTestTools 必須為 false'
-          );
-
-          // 驗證非 Admin 學生不可越權呼叫教練專屬 API
           const denyEmoji = apiSaveMyEmoji(SANDBOX_GID, SIM_STU, '沙盒學生', '🎯', '2026-12');
           assert(denyEmoji && denyEmoji.ok === false && denyEmoji.errorCode === 'FORBIDDEN', '16. 非 Admin 學生不可呼叫 apiSaveMyEmoji');
           const denyBook = apiBookSlot(SANDBOX_GID, SIM_STU, '沙盒學生', '2026-12', '2026-12-15', 10, true);
           assert(denyBook && denyBook.ok === false && denyBook.errorCode === 'FORBIDDEN', '16. 非 Admin 學生不可呼叫 apiBookSlot');
 
-          // 驗證同群組連續由 Admin 與一般學生查詢（命中共享快取）時，絕無快取污染
-          upsertUser(SANDBOX_GID, SIM_ADMIN, '沙盒系統管理員', 'student', 'active', true);
+          upsertUser(SANDBOX_GID, SIM_ADMIN, '沙盒系統管理員', 'student', 'active', true, false);
           invalidateMonthCache(SANDBOX_GID, '2026-12', { includeAdjacent: true });
 
           const mAdmin = apiGetMonthData(SANDBOX_GID, SIM_ADMIN, '沙盒系統管理員', '2026-12', false);
@@ -507,7 +485,7 @@ function runSelfTests() {
           assert(mAdmin.currentUser.isAdmin === true && mAdmin.currentUser.capabilities.canPreviewTrainerView === true, '16. Admin 應取得 canPreviewTrainerView: true');
 
           const rawSharedCache = getCachedMonthPayload(SANDBOX_GID, '2026-12');
-          assert(rawSharedCache !== null && !rawSharedCache.currentUser && !rawSharedCache.isAdmin && !rawSharedCache.capabilities, '16. 共享月快取不可包含 isAdmin 或 capabilities');
+          assert(rawSharedCache !== null && !rawSharedCache.currentUser && !rawSharedCache.isAdmin && !rawSharedCache.isGroupAdmin && !rawSharedCache.capabilities, '16. 共享月快取不可包含 isAdmin、isGroupAdmin 或 capabilities');
 
           const mStu = apiGetMonthData(SANDBOX_GID, SIM_STU, '沙盒學生', '2026-12', false);
           assert(mStu._cacheHit === true, '16. 一般學生緊接著查詢應命中共享快取');
@@ -517,21 +495,18 @@ function runSelfTests() {
         // 測試 17：測試群組虛擬學生替身與雙鎖防呆測試
         runCase(17, '測試群組虛擬替身與雙鎖防呆', () => {
           ensureDefaultCourses(SANDBOX_SOLO_GID);
-          upsertUser(SANDBOX_SOLO_GID, SIM_ADMIN, '單人測試Admin', 'student', 'active', true);
+          upsertUser(SANDBOX_SOLO_GID, SIM_ADMIN, '單人測試Admin', 'student', 'active', true, true);
 
-          // 雙鎖防呆 1：非 Admin 使用者在測試群組
-          const nonAdminInTest = resolveUserCapabilities('student', isSystemAdmin(SIM_STU), isTestGroup(SANDBOX_SOLO_GID));
+          const nonAdminInTest = resolveUserCapabilities('student', false, isSystemAdmin(SIM_STU), isTestGroup(SANDBOX_SOLO_GID));
           assert(nonAdminInTest.canUseTestTools === false, '17. 非 Admin 在測試群組 canUseTestTools 必須為 false');
           const denyNonAdminSwitch = switchTestGroupRole(SANDBOX_SOLO_GID, SIM_STU, 'trainer');
           assert(denyNonAdminSwitch && denyNonAdminSwitch.ok === false, '17. 非 Admin 不可觸發測試群組角色切換');
 
-          // 雙鎖防呆 2：Admin 在非測試群組
-          const adminInProd = resolveUserCapabilities('student', isSystemAdmin(SIM_ADMIN), isTestGroup(SANDBOX_GID));
+          const adminInProd = resolveUserCapabilities('student', false, isSystemAdmin(SIM_ADMIN), isTestGroup(SANDBOX_GID));
           assert(adminInProd.canUseTestTools === false, '17. Admin 在非測試群組 canUseTestTools 必須為 false');
           const denyProdSwitch = switchTestGroupRole(SANDBOX_GID, SIM_ADMIN, 'trainer');
           assert(denyProdSwitch && denyProdSwitch.ok === false, '17. 正式群組不可觸發測試角色切換與虛擬替身');
 
-          // 單人測試群組切換為真實教練 -> 自動建立 __TEST_DUMMY_STUDENT__，getGroupStudent() 不再報錯
           const swTrainer = switchTestGroupRole(SANDBOX_SOLO_GID, SIM_ADMIN, 'trainer');
           assert(swTrainer.ok === true && swTrainer.role === 'trainer' && swTrainer.dummyStudentActivated === true, '17. 單人測試群組切換為教練應自動建立虛擬學生替身');
           assert(getUser(SANDBOX_SOLO_GID, SIM_ADMIN).role === 'trainer', '17. 操作者角色應更新為 trainer');
@@ -541,7 +516,6 @@ function runSelfTests() {
           const soloMonthData = apiGetMonthData(SANDBOX_SOLO_GID, SIM_ADMIN, '單人測試Admin', '2026-12', false);
           assert(soloMonthData.hasStudent === true && soloMonthData.currentUser.role === 'trainer', '17. 開啟 LIFF 時 hasStudent 應為 true 且角色為真實教練');
 
-          // 切換回學生管理員 -> 隨時可無條件還原並自動停用虛擬替身
           const swStudent = switchTestGroupRole(SANDBOX_SOLO_GID, SIM_ADMIN, 'student');
           assert(swStudent.ok === true && swStudent.role === 'student' && swStudent.dummyStudentCleared === true, '17. 還原為學生管理員應成功並停用虛擬替身');
           assert(getUser(SANDBOX_SOLO_GID, SIM_ADMIN).role === 'student', '17. 操作者角色應還原為 student');
@@ -561,18 +535,220 @@ function runSelfTests() {
       cleanupGroupData(SANDBOX_GID);
       cleanupGroupData(SANDBOX_SOLO_GID);
     }
+
+    // ==========================================
+    // Task 06 新增沙盒測試（Test 18～24：群組登記、靜默入列、RBAC、多對多與 Backup）
+    // ==========================================
+    try {
+      // 測試 18：群組登記流程測試（首次登記成功為 pending + isGroupAdmin，重複登記擋下）
+      runCase(18, '群組登記流程與重複擋下', () => {
+        assert(isGroupRegistered(SANDBOX_REG_GID) === false, '18. 未登記群組應回傳 false');
+        const unregReplies = resolveGroupTextReply(SANDBOX_REG_GID, '管理');
+        assert(unregReplies.length === 1 && JSON.stringify(unregReplies[0]).indexOf('register_group') !== -1, '18. 未登記群組輸入關鍵字應回傳登記入口卡');
+
+        const firstReg = registerGroup(SANDBOX_REG_GID, REG_OWNER);
+        assert(firstReg.ok === true && firstReg.group && firstReg.group.status === 'active', '18. 首次登記群組應成功');
+        assert(isGroupRegistered(SANDBOX_REG_GID) === true, '18. 登記後 isGroupRegistered 應為 true');
+
+        const ownerRow = getUser(SANDBOX_REG_GID, REG_OWNER);
+        assert(ownerRow && ownerRow.role === 'pending' && ownerRow.isGroupAdmin === true && ownerRow.status === 'active', '18. 首位登記者應為 role=pending 且 isGroupAdmin=true');
+
+        const dupReg = registerGroup(SANDBOX_REG_GID, REG_MEMBER_1);
+        assert(dupReg.ok === false && dupReg.alreadyRegistered === true, '18. 重複登記必須被擋下並回傳 alreadyRegistered: true');
+      });
+
+      // 測試 19：靜默入列測試（memberJoined 不發訊息、重複 member_checkin 靜默）
+      runCase(19, '靜默入列與重複報到靜默', () => {
+        const joinRes = handleMemberJoined(SANDBOX_REG_GID, {
+          joined: { members: [{ userId: REG_MEMBER_1 }] }
+        });
+        assert(joinRes && joinRes.count === 1 && joinRes.silent === true, '19. memberJoined 應靜默建檔且不回覆訊息');
+        const joinedUser = getUser(SANDBOX_REG_GID, REG_MEMBER_1);
+        assert(joinedUser && joinedUser.role === 'pending' && joinedUser.status === 'active' && joinedUser.isGroupAdmin === false, '19. memberJoined 新成員應為 pending 且非群管');
+
+        const firstCheckin = handleMemberCheckin(SANDBOX_REG_GID, REG_MEMBER_2);
+        assert(firstCheckin.ok === true && firstCheckin.alreadyActive === false && firstCheckin.silent === false, '19. 首次成員報到應完成建檔');
+        const checkedUser = getUser(SANDBOX_REG_GID, REG_MEMBER_2);
+        assert(checkedUser && checkedUser.role === 'pending' && checkedUser.status === 'active', '19. 報到成員應為 pending');
+
+        const secondCheckin = handleMemberCheckin(SANDBOX_REG_GID, REG_MEMBER_2);
+        assert(secondCheckin.ok === true && secondCheckin.alreadyActive === true && secondCheckin.silent === true, '19. 已建檔成員重複點擊報到必須靜默忽略');
+      });
+
+      // 測試 20：權限能力矩陣測試（6 種組合 × 10 個開關）
+      runCase(20, '權限能力矩陣（6 組合 × 10 開關）', () => {
+        const cPending = resolveUserCapabilities('pending', false, false, false);
+        assert(
+          !cPending.canManageSchedule && !cPending.canBookSlots && !cPending.canSetEmoji &&
+          !cPending.canExportSchedule && !cPending.canManageLedger && !cPending.canManageMembers &&
+          !cPending.canSyncGroupInfo && !cPending.canPreviewTrainerView && !cPending.canUseTestTools &&
+          !cPending.canResetGroupData,
+          '20. 一般 pending 全部 10 項能力須為 false'
+        );
+
+        const cPendingAdmin = resolveUserCapabilities('pending', true, false, false);
+        assert(
+          !cPendingAdmin.canManageSchedule && !cPendingAdmin.canBookSlots && !cPendingAdmin.canSetEmoji &&
+          !cPendingAdmin.canExportSchedule && !cPendingAdmin.canManageLedger &&
+          cPendingAdmin.canManageMembers === true && cPendingAdmin.canSyncGroupInfo === true &&
+          !cPendingAdmin.canPreviewTrainerView && !cPendingAdmin.canUseTestTools && !cPendingAdmin.canResetGroupData,
+          '20. pending + isGroupAdmin 僅可管理成員與同步名稱'
+        );
+
+        const cStudent = resolveUserCapabilities('student', false, false, false);
+        assert(
+          cStudent.canManageSchedule === true && !cStudent.canBookSlots && !cStudent.canSetEmoji &&
+          cStudent.canExportSchedule === true && cStudent.canManageLedger === true &&
+          !cStudent.canManageMembers && !cStudent.canSyncGroupInfo &&
+          !cStudent.canPreviewTrainerView && !cStudent.canUseTestTools && !cStudent.canResetGroupData,
+          '20. 一般 student 10 項能力不符規格'
+        );
+
+        const cTrainer = resolveUserCapabilities('trainer', false, false, false);
+        assert(
+          !cTrainer.canManageSchedule && cTrainer.canBookSlots === true && cTrainer.canSetEmoji === true &&
+          cTrainer.canExportSchedule === true && !cTrainer.canManageLedger &&
+          !cTrainer.canManageMembers && !cTrainer.canSyncGroupInfo &&
+          !cTrainer.canPreviewTrainerView && !cTrainer.canUseTestTools && !cTrainer.canResetGroupData,
+          '20. 一般 trainer 10 項能力不符規格'
+        );
+
+        const cStudentAdmin = resolveUserCapabilities('student', true, false, false);
+        assert(
+          cStudentAdmin.canManageSchedule === true && !cStudentAdmin.canBookSlots && !cStudentAdmin.canSetEmoji &&
+          cStudentAdmin.canExportSchedule === true && cStudentAdmin.canManageLedger === true &&
+          cStudentAdmin.canManageMembers === true && cStudentAdmin.canSyncGroupInfo === true &&
+          !cStudentAdmin.canPreviewTrainerView && !cStudentAdmin.canUseTestTools && !cStudentAdmin.canResetGroupData,
+          '20. student + isGroupAdmin 10 項能力不符規格'
+        );
+
+        const cSysAdmin = resolveUserCapabilities('student', false, true, true);
+        assert(
+          cSysAdmin.canManageSchedule === true && !cSysAdmin.canBookSlots && !cSysAdmin.canSetEmoji &&
+          cSysAdmin.canExportSchedule === true && cSysAdmin.canManageLedger === true &&
+          cSysAdmin.canManageMembers === true && cSysAdmin.canSyncGroupInfo === true &&
+          cSysAdmin.canPreviewTrainerView === true && cSysAdmin.canUseTestTools === true &&
+          cSysAdmin.canResetGroupData === true,
+          '20. System Admin（測試群組）10 項能力不符規格'
+        );
+      });
+
+      // 測試 21：多學生共存測試（同群可指派 2 位 student 與 2 位 trainer）
+      runCase(21, '多對多同群多學生與多教練共存', () => {
+        upsertUser(SANDBOX_REG_GID, REG_MEMBER_3, '沙盒成員3', 'pending', 'active', true, false);
+        upsertUser(SANDBOX_REG_GID, REG_PENDING, '待指派成員', 'pending', 'active', true, false);
+
+        const batchRes = apiBatchUpdateGroupMembers(SANDBOX_REG_GID, REG_OWNER, [
+          { userId: REG_OWNER, role: 'student', isGroupAdmin: true },
+          { userId: REG_MEMBER_1, role: 'student', isGroupAdmin: false },
+          { userId: REG_MEMBER_2, role: 'trainer', isGroupAdmin: false },
+          { userId: REG_MEMBER_3, role: 'trainer', isGroupAdmin: false }
+        ]);
+        assert(batchRes.ok === true, '21. 群管批次指派多學生與多教練應成功');
+
+        const students = getGroupStudents(SANDBOX_REG_GID);
+        const trainers = getActiveGroupUsers(SANDBOX_REG_GID).filter(u => u.role === 'trainer');
+        assert(students.length === 2, '21. getGroupStudents 應回傳 2 位學生，不互相覆蓋');
+        assert(trainers.length === 2, '21. 同群應共存 2 位教練');
+        assert(hasActiveStudent(SANDBOX_REG_GID) === true, '21. hasActiveStudent 應為 true');
+      });
+
+      // 測試 22：成員批次更新與最後群管保護測試
+      runCase(22, '成員批次更新權限與最後群管保護', () => {
+        const denyRead = apiGetGroupMembers(SANDBOX_REG_GID, REG_MEMBER_1);
+        assert(denyRead.ok === false && denyRead.errorCode === 'FORBIDDEN', '22. 非群管呼叫 apiGetGroupMembers 須回傳 FORBIDDEN');
+
+        const denyWrite = apiBatchUpdateGroupMembers(SANDBOX_REG_GID, REG_MEMBER_1, [
+          { userId: REG_MEMBER_2, role: 'student', isGroupAdmin: false }
+        ]);
+        assert(denyWrite.ok === false && denyWrite.errorCode === 'FORBIDDEN', '22. 非群管呼叫 apiBatchUpdateGroupMembers 須回傳 FORBIDDEN');
+
+        const lastAdminBlocked = apiBatchUpdateGroupMembers(SANDBOX_REG_GID, REG_OWNER, [
+          { userId: REG_OWNER, role: 'student', isGroupAdmin: false }
+        ]);
+        assert(lastAdminBlocked.ok === false && lastAdminBlocked.errorCode === 'LAST_ADMIN_REQUIRED', '22. 嘗試拔除最後一位群管須回傳 LAST_ADMIN_REQUIRED');
+
+        const promoteAndUpdate = apiBatchUpdateGroupMembers(SANDBOX_REG_GID, REG_OWNER, [
+          { userId: REG_MEMBER_1, role: 'student', isGroupAdmin: true }
+        ]);
+        assert(promoteAndUpdate.ok === true, '22. 正常指派第二位群管應成功');
+        const m1Fresh = getUser(SANDBOX_REG_GID, REG_MEMBER_1);
+        assert(m1Fresh && m1Fresh.isGroupAdmin === true, '22. Users 表應更新 is_group_admin 為 true');
+      });
+
+      // 測試 23：快取防污染測試（共享快取不含 isGroupAdmin／isAdmin／capabilities，pending 不外洩課表）
+      runCase(23, '共享快取防污染與 pending 資料隔離', () => {
+        // 先建立一筆排課資料並將 REG_MEMBER_1 改回非群管一般學生
+        apiBatchUpdateGroupMembers(SANDBOX_REG_GID, REG_OWNER, [
+          { userId: REG_MEMBER_1, role: 'student', isGroupAdmin: false }
+        ]);
+        apiSaveStudentMonthChanges(
+          SANDBOX_REG_GID,
+          REG_OWNER,
+          '2026-12',
+          {},
+          2,
+          [{ date: '2026-12-20', hour: 10, status: 'OPEN' }],
+          false,
+          true
+        );
+        invalidateMonthCache(SANDBOX_REG_GID, '2026-12', { includeAdjacent: true });
+
+        const qOwner = apiGetMonthData(SANDBOX_REG_GID, REG_OWNER, '創群學生', '2026-12', false);
+        assert(qOwner._cacheHit === false && qOwner.currentUser.isGroupAdmin === true && qOwner.currentUser.capabilities.canManageMembers === true, '23. 群管查詢應回傳 isGroupAdmin: true');
+
+        const rawCache = getCachedMonthPayload(SANDBOX_REG_GID, '2026-12');
+        assert(
+          rawCache !== null &&
+          rawCache.isGroupAdmin === undefined &&
+          rawCache.isAdmin === undefined &&
+          rawCache.capabilities === undefined &&
+          rawCache.currentUser === undefined,
+          '23. 共享快取嚴禁包含 isGroupAdmin、isAdmin 或 capabilities'
+        );
+
+        const qMember = apiGetMonthData(SANDBOX_REG_GID, REG_MEMBER_1, '一般學生', '2026-12', false);
+        assert(qMember._cacheHit === true && qMember.currentUser.isGroupAdmin === false && qMember.currentUser.capabilities.canManageMembers === false, '23. 一般學生命中快取時不可污染取得群管權限');
+
+        const qPending = apiGetMonthData(SANDBOX_REG_GID, REG_PENDING, '待指派成員', '2026-12', false);
+        assert(qPending.ok === true && qPending.currentUser.role === 'pending', '23. pending 成員應可取得降級畫面所需基本資訊');
+        assert(Object.keys(qPending.slots || {}).length === 0 && Object.keys(qPending.dayNotes || {}).length === 0, '23. pending 成員不可取得敏感課表 slots 與 dayNotes');
+      });
+
+      // 測試 24：Backup.js 單元測試（不實際寄信）
+      runCase(24, 'Backup.js 格式化、RFC 4180 CSV 與檔名清理', () => {
+        const sampleDate = new Date('2026-12-01T00:00:00Z');
+        const normalized = normalizeSheetValues_([[sampleDate, null, undefined, '文字', 123]], 'Asia/Taipei');
+        assert(normalized.length === 1 && normalized[0][0] === '2026-12-01 08:00:00', '24. normalizeSheetValues_ 應將 Date 轉為固定時區字串');
+        assert(normalized[0][1] === '' && normalized[0][2] === '' && normalized[0][3] === '文字' && normalized[0][4] === 123, '24. normalizeSheetValues_ 應正確處理 null/undefined 與基本型別');
+
+        const csv = rowsToCsv_([
+          ['欄位A', '含,逗號', '含"雙引號"', '含\n換行'],
+          ['純文字', '100', '', 'OK']
+        ]);
+        const expectedCsv = '欄位A,"含,逗號","含""雙引號""","含\n換行"\r\n純文字,100,,OK';
+        assert(csv === expectedCsv, '24. rowsToCsv_ 應符合 RFC 4180 跳脫規格');
+
+        assert(sanitizeBackupFileName_('A/B\\C:D*E?F"G<H>I|J') === 'A_B_C_D_E_F_G_H_I_J', '24. sanitizeBackupFileName_ 應替換所有非法字元');
+        assert(sanitizeBackupFileName_('   ') === 'sheet', '24. sanitizeBackupFileName_ 空白輸入應回退為 sheet');
+      });
+    } finally {
+      cleanupGroupData(SANDBOX_REG_GID);
+    }
   } finally {
     cleanupGroupData(TEST_GID);
     cleanupGroupData(TEST_GID_2);
     cleanupGroupData(SANDBOX_GID);
     cleanupGroupData(SANDBOX_SOLO_GID);
+    cleanupGroupData(SANDBOX_REG_GID);
     clearUserPreferredGroup(MULTI_UID);
     clearUserPreferredGroup(NO_GRP_UID);
     const logSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.LOGS);
     if (logSheet) {
       const lData = logSheet.getDataRange().getValues();
+      const targetGroupIds = [TEST_GID, TEST_GID_2, SANDBOX_GID, SANDBOX_SOLO_GID, SANDBOX_REG_GID];
       for (let i = lData.length - 1; i >= 1; i--) {
-        if (lData[i][1] === TEST_GID || lData[i][1] === TEST_GID_2 || lData[i][1] === SANDBOX_GID || lData[i][1] === SANDBOX_SOLO_GID) {
+        if (targetGroupIds.includes(lData[i][1])) {
           logSheet.deleteRow(i + 1);
         }
       }
@@ -584,7 +760,7 @@ function runSelfTests() {
   const passed = results.filter(r => r.ok).length;
   const failedItems = results.filter(r => !r.ok);
   const failed = failedItems.length;
-  const ok = failed === 0 && total === 17;
+  const ok = failed === 0 && total === 24;
   const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
 
   const lines = [
@@ -599,6 +775,7 @@ function runSelfTests() {
     lines.push('• Test 11～12：局部範圍寫入與月度快取失效 PASS');
     lines.push('• Test 13～15：多角色沙盒權限與搶課衝突 PASS');
     lines.push('• Test 16～17：能力映射隔離、虛擬替身與雙鎖防呆 PASS');
+    lines.push('• Test 18～24：群組登記、靜默入列、RBAC 成員管理、防污染與 Backup PASS');
     lines.push('🧹 測試資料已全數自動清除');
     Logger.log(`🎉 ALL ${total} SELF-TESTS PASSED!`);
   } else {

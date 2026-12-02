@@ -1,3 +1,7 @@
+function parseSheetBool(val) {
+  return val === true || String(val || '').trim().toUpperCase() === 'TRUE';
+}
+
 function getScheduleDeductedTx(groupId, scheduleId) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
   const data = sheet.getDataRange().getValues();
@@ -75,7 +79,7 @@ function getCachedMonthPayload(groupId, yearMonth) {
 function setCachedMonthPayload(groupId, yearMonth, data) {
   if (!groupId || !yearMonth || !data || typeof data !== 'object') return false;
   try {
-    // 嚴禁快取污染：只快取該群組共享資料，絕不寫入 currentUser、user 或個人 undoToken
+    // 嚴禁快取污染：只快取該群組共享資料，絕不寫入 currentUser、user、isAdmin、isGroupAdmin、capabilities 或個人 undoToken
     const sanitized = {
       hasStudent: !!data.hasStudent,
       trainers: Array.isArray(data.trainers) ? data.trainers : [],
@@ -160,7 +164,7 @@ function invalidateMonthCache(groupId, yearMonth, options) {
 }
 
 function normalizeScheduleRow(groupId, recordOrRow, lastCol, existingRow) {
-  const numCols = Math.max(10, Number(lastCol) || 10);
+  const numCols = Math.max(11, Number(lastCol) || 11);
   const now = new Date();
   let row;
 
@@ -173,6 +177,7 @@ function normalizeScheduleRow(groupId, recordOrRow, lastCol, existingRow) {
     row[3] = Number(row[3]);
     row[8] = row[8] || now;
     if (row[9] === undefined) row[9] = existingRow ? (existingRow[9] || '') : '';
+    if (row[10] === undefined) row[10] = existingRow ? (existingRow[10] || '') : '';
   } else {
     const rec = recordOrRow || {};
     const targetHour = (rec.hour !== undefined) ? Number(rec.hour) : Number(rec.timeSlot);
@@ -187,7 +192,8 @@ function normalizeScheduleRow(groupId, recordOrRow, lastCol, existingRow) {
       rec.trainerName !== undefined ? rec.trainerName : (existingRow ? existingRow[6] : ''),
       rec.courseName !== undefined ? rec.courseName : (existingRow ? existingRow[7] : '未定'),
       rec.updatedAt || now,
-      rec.deductedTxId !== undefined ? rec.deductedTxId : (existingRow ? existingRow[9] : '')
+      rec.deductedTxId !== undefined ? rec.deductedTxId : (existingRow ? existingRow[9] : ''),
+      rec.studentIds !== undefined ? rec.studentIds : (existingRow ? (existingRow[10] || '') : '')
     ];
   }
 
@@ -233,7 +239,7 @@ function getScheduleRowsByMonth(groupId, yearMonth) {
 function upsertScheduleRow(groupId, slotRecord, context) {
   const sheet = (context && context.sheet) || SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
   const data = (context && Array.isArray(context.data)) ? context.data : sheet.getDataRange().getValues();
-  const lastCol = Math.max(10, (context && context.lastCol) || sheet.getLastColumn());
+  const lastCol = Math.max(11, (context && context.lastCol) || sheet.getLastColumn());
   const targetDate = formatDateCell(slotRecord.date);
   const targetHour = (slotRecord.hour !== undefined) ? Number(slotRecord.hour) : Number(slotRecord.timeSlot);
 
@@ -266,7 +272,7 @@ function upsertScheduleRow(groupId, slotRecord, context) {
 function replaceMonthScheduleRows(groupId, yearMonth, newMonthRows) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
   const data = sheet.getDataRange().getValues();
-  const lastCol = Math.max(10, sheet.getLastColumn());
+  const lastCol = Math.max(11, sheet.getLastColumn());
   const normalizedRows = (newMonthRows || []).map(item => normalizeScheduleRow(groupId, item, lastCol, null));
 
   const rowIndices = [];
@@ -346,7 +352,7 @@ function replaceMonthScheduleRows(groupId, yearMonth, newMonthRows) {
 }
 
 // ==========================================
-// 12. 環境參數、LIFF 驗票、多群組解析與快取工具函式
+// 12. 環境參數、權限能力分層、群組管理、LIFF 驗票與快取工具函式
 // ==========================================
 function getLineToken() {
   const token = PropertiesService.getScriptProperties().getProperty('LINE_CHANNEL_ACCESS_TOKEN');
@@ -391,19 +397,34 @@ function isSystemAdmin(userId) {
   return getAdminUserIds().includes(cleanId);
 }
 
-function resolveUserCapabilities(role, isAdmin, isTestGroupFlag) {
+function resolveUserCapabilities(role, isGroupAdmin, isSystemAdminFlag, isTestGroupFlag) {
   const r = String(role || '').trim();
-  const admin = Boolean(isAdmin);
-  const testGrp = Boolean(isTestGroupFlag);
+  let groupAdmin = false;
+  let sysAdmin = false;
+  let testGrp = false;
+
+  if (arguments.length === 3) {
+    // 向下相容舊版 3 參數簽章：(role, isAdmin, isTestGroup)
+    groupAdmin = false;
+    sysAdmin = Boolean(isGroupAdmin);
+    testGrp = Boolean(isSystemAdminFlag);
+  } else {
+    groupAdmin = Boolean(isGroupAdmin);
+    sysAdmin = Boolean(isSystemAdminFlag);
+    testGrp = Boolean(isTestGroupFlag);
+  }
+
   return {
     canManageSchedule: r === 'student',
     canBookSlots: r === 'trainer',
     canSetEmoji: r === 'trainer',
-    canExportSchedule: Boolean(r),
+    canExportSchedule: r === 'student' || r === 'trainer',
     canManageLedger: r === 'student',
-    canPreviewTrainerView: admin,
-    canUseTestTools: Boolean(admin && testGrp),
-    canResetGroupData: admin
+    canManageMembers: Boolean(groupAdmin || sysAdmin),
+    canSyncGroupInfo: Boolean(groupAdmin || sysAdmin),
+    canPreviewTrainerView: Boolean(sysAdmin),
+    canUseTestTools: Boolean(sysAdmin && testGrp),
+    canResetGroupData: Boolean(sysAdmin)
   };
 }
 
@@ -462,13 +483,315 @@ function verifyLiffIdToken(idToken) {
   return verified;
 }
 
+// ==========================================
+// 群組實體化、LINE Group Summary API 與真實名稱快取
+// ==========================================
+function fetchLineGroupSummary(groupId) {
+  if (!groupId) return null;
+  try {
+    const url = `https://api.line.me/v2/bot/group/${encodeURIComponent(groupId)}/summary`;
+    const res = UrlFetchApp.fetch(url, {
+      method: 'get',
+      headers: { Authorization: 'Bearer ' + getLineToken() },
+      muteHttpExceptions: true
+    });
+    if (res.getResponseCode() !== 200) return null;
+    const data = JSON.parse(res.getContentText());
+    if (!data || typeof data !== 'object') return null;
+    return {
+      groupId: data.groupId || groupId,
+      groupName: String(data.groupName || '').trim(),
+      pictureUrl: data.pictureUrl || ''
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+function invalidateGroupRecordCache(groupId) {
+  if (!groupId) return;
+  const cache = CacheService.getScriptCache();
+  cache.remove(`grp_rec_${groupId}`);
+  cache.remove(`grp_name_${groupId}`);
+}
+
+function getGroupRecord(groupId) {
+  if (!groupId) return null;
+  const cache = CacheService.getScriptCache();
+  const cacheKey = `grp_rec_${groupId}`;
+  const cached = cache.get(cacheKey);
+  if (cached) {
+    try {
+      const parsed = JSON.parse(cached);
+      if (parsed && parsed.groupId) return parsed;
+    } catch (e) {}
+  }
+
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.GROUPS);
+  if (!sheet) return null;
+  const data = sheet.getDataRange().getValues();
+  for (let i = 1; i < data.length; i++) {
+    if (String(data[i][0] || '').trim() === groupId) {
+      const rec = {
+        row: i + 1,
+        groupId: String(data[i][0] || '').trim(),
+        groupName: String(data[i][1] || '').trim(),
+        status: String(data[i][2] || '').trim(),
+        ownerUserId: String(data[i][3] || '').trim(),
+        createdAt: data[i][4] || '',
+        updatedAt: data[i][5] || ''
+      };
+      cache.put(cacheKey, JSON.stringify(rec), 3600);
+      return rec;
+    }
+  }
+  return null;
+}
+
+function getGroupDisplayName(groupId, forceRefresh) {
+  if (!groupId) return '訓練群組';
+  const fallback = `訓練群組 (${String(groupId).slice(-4)})`;
+  const cache = CacheService.getScriptCache();
+  const nameKey = `grp_name_${groupId}`;
+
+  if (!forceRefresh) {
+    const cachedName = cache.get(nameKey);
+    if (cachedName) return cachedName;
+  }
+
+  const rec = getGroupRecord(groupId);
+  if (!forceRefresh && rec && rec.groupName) {
+    cache.put(nameKey, rec.groupName, 21600);
+    return rec.groupName;
+  }
+
+  const summary = fetchLineGroupSummary(groupId);
+  if (summary && summary.groupName) {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.GROUPS);
+    if (sheet) {
+      const data = sheet.getDataRange().getValues();
+      let foundIdx = -1;
+      for (let i = 1; i < data.length; i++) {
+        if (String(data[i][0] || '').trim() === groupId) {
+          foundIdx = i;
+          break;
+        }
+      }
+      if (foundIdx !== -1) {
+        const updatedRow = data[foundIdx].slice();
+        while (updatedRow.length < 6) updatedRow.push('');
+        updatedRow[1] = summary.groupName;
+        updatedRow[5] = new Date();
+        sheet.getRange(foundIdx + 1, 1, 1, 6).setValues([updatedRow.slice(0, 6)]);
+      }
+    }
+    invalidateGroupRecordCache(groupId);
+    cache.put(nameKey, summary.groupName, 21600);
+    return summary.groupName;
+  }
+
+  if (rec && rec.groupName) {
+    cache.put(nameKey, rec.groupName, 21600);
+    return rec.groupName;
+  }
+
+  return fallback;
+}
+
+function registerGroup(groupId, ownerUserId) {
+  if (!groupId || !ownerUserId) {
+    return { ok: false, message: '無效的群組或使用者' };
+  }
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    throw new Error('系統忙碌中，請稍後再試');
+  }
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    let sheet = ss.getSheetByName(SHEETS.GROUPS);
+    if (!sheet) {
+      initSheets();
+      sheet = ss.getSheetByName(SHEETS.GROUPS);
+    }
+
+    const data = sheet.getDataRange().getValues();
+    let existingIdx = -1;
+    for (let i = 1; i < data.length; i++) {
+      if (String(data[i][0] || '').trim() === groupId) {
+        existingIdx = i;
+        break;
+      }
+    }
+
+    if (existingIdx !== -1 && String(data[existingIdx][2] || '').trim() === 'active') {
+      const existingGroup = {
+        groupId: groupId,
+        groupName: String(data[existingIdx][1] || '').trim() || `訓練群組 (${String(groupId).slice(-4)})`,
+        status: 'active',
+        ownerUserId: String(data[existingIdx][3] || '').trim()
+      };
+      return { ok: false, alreadyRegistered: true, group: existingGroup };
+    }
+
+    const summary = fetchLineGroupSummary(groupId);
+    const fetchedName = (summary && summary.groupName) ? summary.groupName : '';
+    const storedName = fetchedName || (existingIdx !== -1 ? String(data[existingIdx][1] || '').trim() : '');
+    const now = new Date();
+
+    if (existingIdx !== -1) {
+      const createdAt = data[existingIdx][4] || now;
+      sheet.getRange(existingIdx + 1, 1, 1, 6).setValues([[groupId, storedName, 'active', ownerUserId, createdAt, now]]);
+    } else {
+      sheet.appendRow([groupId, storedName, 'active', ownerUserId, now, now]);
+    }
+
+    ensureDefaultCourses(groupId);
+    const ownerName = fetchGroupMemberName(groupId, ownerUserId);
+    upsertUser(groupId, ownerUserId, ownerName, 'pending', 'active', true, true);
+
+    invalidateGroupRecordCache(groupId);
+    invalidateUserCache(groupId, ownerUserId);
+    if (storedName) {
+      CacheService.getScriptCache().put(`grp_name_${groupId}`, storedName, 21600);
+    }
+
+    const displayName = storedName || `訓練群組 (${String(groupId).slice(-4)})`;
+    return {
+      ok: true,
+      group: {
+        groupId: groupId,
+        groupName: displayName,
+        status: 'active',
+        ownerUserId: ownerUserId
+      }
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function syncGroupName(groupId) {
+  if (!groupId) return { ok: false, groupName: '訓練群組', synced: false };
+  const summary = fetchLineGroupSummary(groupId);
+  if (summary && summary.groupName) {
+    const lock = LockService.getScriptLock();
+    if (lock.tryLock(10000)) {
+      try {
+        const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.GROUPS);
+        if (sheet) {
+          const data = sheet.getDataRange().getValues();
+          const now = new Date();
+          let foundIdx = -1;
+          for (let i = 1; i < data.length; i++) {
+            if (String(data[i][0] || '').trim() === groupId) {
+              foundIdx = i;
+              break;
+            }
+          }
+          if (foundIdx !== -1) {
+            const updatedRow = data[foundIdx].slice();
+            while (updatedRow.length < 6) updatedRow.push('');
+            updatedRow[1] = summary.groupName;
+            updatedRow[5] = now;
+            sheet.getRange(foundIdx + 1, 1, 1, 6).setValues([updatedRow.slice(0, 6)]);
+          } else if (isGroupRegistered(groupId)) {
+            sheet.appendRow([groupId, summary.groupName, 'active', '', now, now]);
+          }
+        }
+      } finally {
+        lock.releaseLock();
+      }
+    }
+    invalidateGroupRecordCache(groupId);
+    CacheService.getScriptCache().put(`grp_name_${groupId}`, summary.groupName, 21600);
+    return { ok: true, groupName: summary.groupName, synced: true };
+  }
+
+  invalidateGroupRecordCache(groupId);
+  return { ok: true, groupName: getGroupDisplayName(groupId, false), synced: false };
+}
+
+function isGroupRegistered(groupId) {
+  if (!groupId) return false;
+  const rec = getGroupRecord(groupId);
+  if (rec) {
+    return rec.status === 'active';
+  }
+
+  // 既有群組無縫補登（Lazy Migration）：若 Groups 查無紀錄，但 Users 已有 active student/trainer
+  const activeUsers = getActiveGroupUsers(groupId);
+  const qualified = activeUsers.filter(u => u.role === 'student' || u.role === 'trainer');
+  if (qualified.length === 0) {
+    return false;
+  }
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    return true;
+  }
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    let gSheet = ss.getSheetByName(SHEETS.GROUPS);
+    if (!gSheet) {
+      initSheets();
+      gSheet = ss.getSheetByName(SHEETS.GROUPS);
+    }
+    const gData = gSheet.getDataRange().getValues();
+    for (let i = 1; i < gData.length; i++) {
+      if (String(gData[i][0] || '').trim() === groupId) {
+        invalidateGroupRecordCache(groupId);
+        return String(gData[i][2] || '').trim() === 'active';
+      }
+    }
+
+    const realStudents = qualified.filter(u => u.role === 'student' && u.userId !== '__TEST_DUMMY_STUDENT__');
+    const firstStudent = realStudents[0] || qualified.find(u => u.role === 'student');
+    const firstAdmin = qualified.find(u => isSystemAdmin(u.userId));
+    const owner = firstStudent || firstAdmin || qualified[0];
+    const ownerUserId = owner ? owner.userId : '';
+
+    const summary = fetchLineGroupSummary(groupId);
+    const groupName = (summary && summary.groupName) ? summary.groupName : '';
+    const now = new Date();
+    gSheet.appendRow([groupId, groupName, 'active', ownerUserId, now, now]);
+
+    if (ownerUserId) {
+      const uSheet = ss.getSheetByName(SHEETS.USERS);
+      if (uSheet) {
+        const uData = uSheet.getDataRange().getValues();
+        const uCols = Math.max(8, uSheet.getLastColumn());
+        for (let i = 1; i < uData.length; i++) {
+          if (uData[i][0] === groupId && uData[i][1] === ownerUserId) {
+            const rowCopy = uData[i].slice();
+            while (rowCopy.length < uCols) rowCopy.push('');
+            rowCopy[5] = now;
+            rowCopy[7] = true;
+            uSheet.getRange(i + 1, 1, 1, uCols).setValues([rowCopy]);
+            break;
+          }
+        }
+      }
+    }
+
+    invalidateGroupRecordCache(groupId);
+    invalidateUserCache(groupId, ownerUserId);
+    if (groupName) {
+      CacheService.getScriptCache().put(`grp_name_${groupId}`, groupName, 21600);
+    }
+    return true;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 function getUserActiveGroups(userId) {
   if (!userId) return [];
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
   if (!sheet) return [];
 
   const data = sheet.getDataRange().getValues();
-  const cache = CacheService.getScriptCache();
   const seen = new Set();
   const list = [];
 
@@ -480,12 +803,12 @@ function getUserActiveGroups(userId) {
     if (seen.has(gid)) continue;
     seen.add(gid);
 
-    const cachedName = cache.get('grp_name_' + gid);
-    const groupName = cachedName || ('訓練群組 (' + gid.slice(-4) + ')');
+    const groupName = getGroupDisplayName(gid, false);
     list.push({
       groupId: gid,
       groupName: groupName,
-      role: data[i][3] || 'trainer',
+      role: data[i][3] || 'pending',
+      isGroupAdmin: parseSheetBool(data[i][7]),
       emoji: data[i][6] || '',
       displayName: data[i][2] || ''
     });
@@ -531,11 +854,14 @@ function getWebAppExecUrl() {
   return url.replace(/\/dev$/, '/exec');
 }
 
-function buildLiffCalendarUrl(groupId) {
+function buildLiffCalendarUrl(groupId, openTab) {
   const liffId = getLiffId();
   if (!liffId) return '';
-  if (groupId) {
-    return `https://liff.line.me/${liffId}?groupId=${encodeURIComponent(groupId)}`;
+  const queryParts = [];
+  if (groupId) queryParts.push(`groupId=${encodeURIComponent(groupId)}`);
+  if (openTab) queryParts.push(`openTab=${encodeURIComponent(openTab)}`);
+  if (queryParts.length > 0) {
+    return `https://liff.line.me/${liffId}?${queryParts.join('&')}`;
   }
   return `https://liff.line.me/${liffId}`;
 }
@@ -586,13 +912,31 @@ function getActiveGroupUsers(groupId) {
       list.push({
         userId: data[i][1],
         displayName: data[i][2],
-        role: data[i][3],
-        avatarEmoji: data[i][6] || ''
+        role: data[i][3] || 'pending',
+        status: data[i][4],
+        updatedAt: data[i][5] instanceof Date ? Utilities.formatDate(data[i][5], 'Asia/Taipei', 'yyyy-MM-dd HH:mm:ss') : String(data[i][5] || ''),
+        avatarEmoji: data[i][6] || '',
+        isGroupAdmin: parseSheetBool(data[i][7])
       });
     }
   }
   if (list.length > 0) cache.put(`users_${groupId}`, JSON.stringify(list), 300);
   return list;
+}
+
+function getGroupStudents(groupId) {
+  return getActiveGroupUsers(groupId).filter(u => u.role === 'student');
+}
+
+function hasActiveStudent(groupId) {
+  return getGroupStudents(groupId).length > 0;
+}
+
+function getGroupStudent(groupId) {
+  const students = getGroupStudents(groupId);
+  if (students.length === 0) return null;
+  const s = students[0];
+  return { userId: s.userId, displayName: s.displayName, isGroupAdmin: Boolean(s.isGroupAdmin) };
 }
 
 function getScheduleConfig(groupId) {
@@ -751,12 +1095,14 @@ function invalidateGroupCache(groupId) {
   cache.remove(`courses_${groupId}`);
   cache.remove(`users_${groupId}`);
   cache.remove(`cfg_${groupId}`);
+  cache.remove(`grp_rec_${groupId}`);
+  cache.remove(`grp_name_${groupId}`);
 }
 
 function cleanupGroupData(groupId) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const affectedMonths = new Set();
-  [SHEETS.LEDGER, SHEETS.USERS, SHEETS.COURSES, SHEETS.SCHEDULES, SHEETS.WEEKLY_RULES, SHEETS.SCHED_CONFIG].forEach(name => {
+  [SHEETS.GROUPS, SHEETS.LEDGER, SHEETS.USERS, SHEETS.COURSES, SHEETS.SCHEDULES, SHEETS.WEEKLY_RULES, SHEETS.SCHED_CONFIG].forEach(name => {
     const sheet = ss.getSheetByName(name);
     if (!sheet) return;
     const data = sheet.getDataRange().getValues();
@@ -852,6 +1198,7 @@ function appendLedgerRow(txId, groupId, user, txType, courseName, delta, note, r
 
 function getUser(groupId, userId) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
+  if (!sheet) return null;
   const data = sheet.getDataRange().getValues();
   for (let i = 1; i < data.length; i++) {
     if (data[i][0] === groupId && data[i][1] === userId) {
@@ -860,34 +1207,148 @@ function getUser(groupId, userId) {
         groupId: data[i][0],
         userId: data[i][1],
         displayName: data[i][2],
-        role: data[i][3],
+        role: data[i][3] || 'pending',
         status: data[i][4],
-        avatarEmoji: data[i][6] || ''
+        updatedAt: data[i][5] instanceof Date ? Utilities.formatDate(data[i][5], 'Asia/Taipei', 'yyyy-MM-dd HH:mm:ss') : String(data[i][5] || ''),
+        avatarEmoji: data[i][6] || '',
+        isGroupAdmin: parseSheetBool(data[i][7])
       };
     }
   }
   return null;
 }
 
-function getGroupStudent(groupId) {
-  const users = getActiveGroupUsers(groupId);
-  const s = users.find(u => u.role === 'student');
-  return s ? { userId: s.userId, displayName: s.displayName } : null;
-}
-
-function upsertUser(groupId, userId, displayName, role, status, overwriteRole) {
+function upsertUser(groupId, userId, displayName, role, status, forceRole, isGroupAdmin) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
   const existing = getUser(groupId, userId);
   const now = new Date();
   if (existing) {
-    const finalRole = overwriteRole ? role : existing.role;
-    sheet.getRange(existing.row, 3, 1, 4).setValues([[displayName, finalRole, status, now]]);
-    invalidateUserCache(groupId);
-    return { groupId, userId, displayName, role: finalRole, status, avatarEmoji: existing.avatarEmoji || '' };
+    const finalRole = forceRole ? role : existing.role;
+    const finalIsGroupAdmin = (isGroupAdmin === undefined) ? Boolean(existing.isGroupAdmin) : Boolean(isGroupAdmin);
+    const emoji = existing.avatarEmoji || '';
+    sheet.getRange(existing.row, 3, 1, 6).setValues([[displayName, finalRole, status, now, emoji, finalIsGroupAdmin]]);
+    invalidateUserCache(groupId, userId);
+    return {
+      groupId: groupId,
+      userId: userId,
+      displayName: displayName,
+      role: finalRole,
+      status: status,
+      avatarEmoji: emoji,
+      isGroupAdmin: finalIsGroupAdmin
+    };
   }
-  sheet.appendRow([groupId, userId, displayName, role, status, now, '']);
-  invalidateUserCache(groupId);
-  return { groupId, userId, displayName, role, status, avatarEmoji: '' };
+  const finalIsGroupAdmin = Boolean(isGroupAdmin);
+  sheet.appendRow([groupId, userId, displayName, role, status, now, '', finalIsGroupAdmin]);
+  invalidateUserCache(groupId, userId);
+  return {
+    groupId: groupId,
+    userId: userId,
+    displayName: displayName,
+    role: role,
+    status: status,
+    avatarEmoji: '',
+    isGroupAdmin: finalIsGroupAdmin
+  };
+}
+
+function batchUpdateGroupMembers(groupId, updates) {
+  if (!groupId || !Array.isArray(updates)) {
+    return { ok: false, errorCode: 'INVALID_PARAMS', message: '無效的成員更新參數' };
+  }
+
+  const allowedRoles = ['pending', 'student', 'trainer'];
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    throw new Error('系統忙碌中，請稍後再試');
+  }
+
+  try {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
+    if (!sheet) {
+      return { ok: false, errorCode: 'NOT_FOUND', message: '找不到 Users 工作表' };
+    }
+
+    const data = sheet.getDataRange().getValues();
+    const numCols = Math.max(8, sheet.getLastColumn());
+    const activeRowMap = {};
+
+    for (let i = 1; i < data.length; i++) {
+      while (data[i].length < numCols) data[i].push('');
+      if (data[i][0] === groupId && data[i][4] === 'active') {
+        activeRowMap[String(data[i][1])] = i;
+      }
+    }
+
+    // 整理更新對照表並驗證角色合法性
+    const normalizedUpdates = {};
+    for (let j = 0; j < updates.length; j++) {
+      const item = updates[j];
+      if (!item || !item.userId) continue;
+      const uid = String(item.userId).trim();
+      if (uid === '__TEST_DUMMY_STUDENT__') continue;
+      if (activeRowMap[uid] === undefined) continue;
+
+      const row = data[activeRowMap[uid]];
+      const targetRole = (item.role !== undefined && item.role !== null) ? String(item.role).trim() : String(row[3] || 'pending').trim();
+      if (!allowedRoles.includes(targetRole)) {
+        return { ok: false, errorCode: 'INVALID_ROLE', message: `不支援的角色值：${targetRole}` };
+      }
+      const targetIsAdmin = (item.isGroupAdmin !== undefined) ? Boolean(item.isGroupAdmin) : parseSheetBool(row[7]);
+      normalizedUpdates[uid] = { role: targetRole, isGroupAdmin: targetIsAdmin };
+    }
+
+    // 模擬套用後檢查：群組內不可移除最後一位 isGroupAdmin
+    let remainingAdminCount = 0;
+    Object.keys(activeRowMap).forEach(uid => {
+      if (uid === '__TEST_DUMMY_STUDENT__') return;
+      const row = data[activeRowMap[uid]];
+      const isAdminAfter = normalizedUpdates[uid] !== undefined
+        ? normalizedUpdates[uid].isGroupAdmin
+        : parseSheetBool(row[7]);
+      if (isAdminAfter) remainingAdminCount++;
+    });
+
+    if (remainingAdminCount < 1) {
+      return {
+        ok: false,
+        errorCode: 'LAST_ADMIN_REQUIRED',
+        message: '群組至少須保留一位群組管理員'
+      };
+    }
+
+    const now = new Date();
+    const affectedUserIds = Object.keys(normalizedUpdates);
+    let updatedCount = 0;
+
+    affectedUserIds.forEach(uid => {
+      const idx = activeRowMap[uid];
+      const upd = normalizedUpdates[uid];
+      const curRole = String(data[idx][3] || 'pending').trim();
+      const curAdmin = parseSheetBool(data[idx][7]);
+      if (curRole !== upd.role || curAdmin !== upd.isGroupAdmin) {
+        data[idx][3] = upd.role;
+        data[idx][5] = now;
+        data[idx][7] = upd.isGroupAdmin;
+        updatedCount++;
+      }
+    });
+
+    if (updatedCount > 0) {
+      while (data[0].length < numCols) data[0].push('');
+      sheet.getRange(1, 1, data.length, numCols).setValues(data);
+    }
+
+    invalidateUserCache(groupId);
+    affectedUserIds.forEach(uid => invalidateUserCache(groupId, uid));
+    invalidateGroupCache(groupId);
+    const todayYm = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+    invalidateMonthCache(groupId, todayYm, { includeAdjacent: true });
+
+    return { ok: true, updatedCount: updatedCount };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function markUserLeft(groupId, userId) {
@@ -895,7 +1356,7 @@ function markUserLeft(groupId, userId) {
   const existing = getUser(groupId, userId);
   if (existing) {
     sheet.getRange(existing.row, 5, 1, 2).setValues([['left', new Date()]]);
-    invalidateUserCache(groupId);
+    invalidateUserCache(groupId, userId);
   }
 }
 

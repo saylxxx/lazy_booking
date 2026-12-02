@@ -25,8 +25,9 @@ function requireActiveGroupMember(groupId, userId) {
 
 function getUserCapabilitiesForGroup(groupId, user) {
   const isAdmin = isSystemAdmin(user && user.userId);
-  const capabilities = resolveUserCapabilities(user && user.role, isAdmin, isTestGroup(groupId));
-  return { isAdmin: isAdmin, capabilities: capabilities };
+  const isGroupAdmin = Boolean(user && user.isGroupAdmin);
+  const capabilities = resolveUserCapabilities(user && user.role, isGroupAdmin, isAdmin, isTestGroup(groupId));
+  return { isAdmin: isAdmin, isGroupAdmin: isGroupAdmin, capabilities: capabilities };
 }
 
 function getAffectedMonthsForDate(dateStr) {
@@ -41,7 +42,7 @@ function getAffectedMonthsForDate(dateStr) {
 }
 
 function buildSharedMonthPayload(groupId, targetMonth, preloadedSchedulesData) {
-  const hasStudent = !!getGroupStudent(groupId);
+  const hasStudent = hasActiveStudent(groupId);
   const config = getScheduleConfig(groupId);
   const groupUsers = getActiveGroupUsers(groupId);
   const userTagMap = {};
@@ -124,6 +125,41 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump, inclu
   const user = requireActiveGroupMember(groupId, userId);
   const todayStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd');
   let targetMonth = monthStr || todayStr.slice(0, 7);
+  const groupName = getGroupDisplayName(groupId, false);
+  const auth = getUserCapabilitiesForGroup(groupId, user);
+
+  const currentUser = {
+    userId: user.userId,
+    displayName: user.displayName,
+    role: user.role,
+    avatarEmoji: user.avatarEmoji || '',
+    isAdmin: auth.isAdmin,
+    isGroupAdmin: auth.isGroupAdmin,
+    capabilities: auth.capabilities
+  };
+
+  // pending 成員僅回傳群組資訊與權限（供降級畫面或群管開啟成員管理），不回傳敏感課表與備註
+  if (user.role === 'pending') {
+    const config = getScheduleConfig(groupId);
+    return {
+      ok: true,
+      activeGroupId: groupId,
+      groupName: groupName,
+      groups: grp.groups,
+      currentUser: currentUser,
+      user: Object.assign({}, currentUser),
+      hasStudent: hasActiveStudent(groupId),
+      trainers: [],
+      config: config,
+      monthStr: targetMonth,
+      monthDates: getMonthDateList(targetMonth),
+      weeklyLimits: {},
+      slots: {},
+      dayNotes: {},
+      _cacheHit: false
+    };
+  }
+
   let preloadedData = null;
   let shared = null;
   let cacheHit = false;
@@ -205,30 +241,13 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump, inclu
     }
   }
 
-  const isAdmin = isSystemAdmin(user.userId);
-  const capabilities = resolveUserCapabilities(user.role, isAdmin, isTestGroup(groupId));
-
-  const currentUser = {
-    userId: user.userId,
-    displayName: user.displayName,
-    role: user.role,
-    avatarEmoji: user.avatarEmoji || '',
-    isAdmin: isAdmin,
-    capabilities: capabilities
-  };
-
   const result = {
+    ok: true,
     activeGroupId: groupId,
+    groupName: groupName,
     groups: grp.groups,
     currentUser: currentUser,
-    user: {
-      userId: user.userId,
-      displayName: user.displayName,
-      role: user.role,
-      avatarEmoji: user.avatarEmoji || '',
-      isAdmin: isAdmin,
-      capabilities: capabilities
-    },
+    user: Object.assign({}, currentUser),
     hasStudent: shared.hasStudent,
     trainers: shared.trainers,
     config: shared.config,
@@ -323,7 +342,7 @@ function apiUndoScheduleAction(groupId, userId, undoId, monthStr, silentPush) {
 
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
     const data = sheet.getDataRange().getValues();
-    const numCols = Math.max(10, sheet.getLastColumn());
+    const numCols = Math.max(11, sheet.getLastColumn());
     const now = new Date();
 
     const rowIndexMap = {};
@@ -425,6 +444,7 @@ function apiUndoScheduleAction(groupId, userId, undoId, monthStr, silentPush) {
               ent.beforeTrainerName || '',
               ent.beforeCourseName || '未定',
               now,
+              '',
               ''
             ]);
           }
@@ -486,11 +506,19 @@ function apiSaveMyEmoji(groupId, userId, displayName, emoji, currentMonthStr) {
 
     const uSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
     const uData = uSheet.getDataRange().getValues();
+    const uNumCols = Math.max(8, uSheet.getLastColumn());
+    let targetIdx = -1;
     for (let i = 1; i < uData.length; i++) {
       if (uData[i][0] === groupId && uData[i][1] === userId) {
-        uSheet.getRange(i + 1, 7).setValue(cleanEmoji);
+        targetIdx = i;
         break;
       }
+    }
+    if (targetIdx !== -1) {
+      const updatedRow = uData[targetIdx].slice();
+      while (updatedRow.length < uNumCols) updatedRow.push('');
+      updatedRow[6] = cleanEmoji;
+      uSheet.getRange(targetIdx + 1, 1, 1, uNumCols).setValues([updatedRow.slice(0, uNumCols)]);
     }
     invalidateUserCache(groupId);
     const targetYm = currentMonthStr || Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
@@ -521,7 +549,7 @@ function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, 
 
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
     const data = sheet.getDataRange().getValues();
-    const numCols = Math.max(10, sheet.getLastColumn());
+    const numCols = Math.max(11, sheet.getLastColumn());
     const rowIndexMap = {};
 
     for (let i = 1; i < data.length; i++) {
@@ -665,6 +693,7 @@ function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, 
             '',
             '未定',
             now,
+            '',
             ''
           ]);
         }
@@ -767,7 +796,7 @@ function apiSaveScheduleSettings(groupId, userId, startHour, endHour, defaultWee
     if (trainerEmojis && typeof trainerEmojis === 'object') {
       const uSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
       const uData = uSheet.getDataRange().getValues();
-      const uNumCols = Math.max(7, uSheet.getLastColumn());
+      const uNumCols = Math.max(8, uSheet.getLastColumn());
       const usedSet = new Set();
       Object.keys(trainerEmojis).forEach(uid => {
         const em = String(trainerEmojis[uid] || '').trim();
@@ -824,7 +853,7 @@ function apiBookSlot(groupId, userId, displayName, monthStr, dateStr, hour, sile
 
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
     const data = sheet.getDataRange().getValues();
-    const numCols = Math.max(10, sheet.getLastColumn());
+    const numCols = Math.max(11, sheet.getLastColumn());
 
     let targetIdx = -1;
     let weeklyBookedCount = 0;
@@ -949,7 +978,7 @@ function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDa
 
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
     const data = sheet.getDataRange().getValues();
-    const numCols = Math.max(10, sheet.getLastColumn());
+    const numCols = Math.max(11, sheet.getLastColumn());
 
     let oldIdx = -1;
     let newIdx = -1;
@@ -1315,7 +1344,7 @@ function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRu
     const config = getScheduleConfig(groupId);
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
     const sheetData = sheet.getDataRange().getValues();
-    const numCols = Math.max(10, sheet.getLastColumn());
+    const numCols = Math.max(11, sheet.getLastColumn());
 
     const dbSlots = {};
     for (let i = 1; i < sheetData.length; i++) {
@@ -1540,7 +1569,7 @@ function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRu
         sheetData[idx][8] = now;
       } else {
         if (!newDayNotesByMonth[ym]) newDayNotesByMonth[ym] = [];
-        newDayNotesByMonth[ym].push([generateSchedId(), groupId, "'" + dn.date, -1, 'DAY_NOTE', '', '', dn.note, now, '']);
+        newDayNotesByMonth[ym].push([generateSchedId(), groupId, "'" + dn.date, -1, 'DAY_NOTE', '', '', dn.note, now, '', '']);
       }
     });
 
@@ -1594,4 +1623,103 @@ function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRu
   } finally {
     lock.releaseLock();
   }
+}
+
+// ==========================================
+// 8.5 LIFF 群組成員管理與群組名稱同步 API（純靜默寫入，0 則 LINE 推送）
+// ==========================================
+function formatGroupMembersList(groupId) {
+  const activeUsers = getActiveGroupUsers(groupId);
+  return activeUsers
+    .filter(u => u && u.userId && u.userId !== TEST_DUMMY_STUDENT_ID)
+    .map(u => ({
+      userId: u.userId,
+      displayName: u.displayName || '群組成員',
+      role: u.role || 'pending',
+      isGroupAdmin: Boolean(u.isGroupAdmin),
+      avatarEmoji: u.avatarEmoji || '',
+      status: 'active',
+      updatedAt: u.updatedAt || ''
+    }));
+}
+
+function apiGetGroupMembers(groupId, userId) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
+  const user = requireActiveGroupMember(groupId, userId);
+  const auth = getUserCapabilitiesForGroup(groupId, user);
+  if (!auth.capabilities.canManageMembers) {
+    return { ok: false, errorCode: 'FORBIDDEN', message: '您沒有管理群組成員的權限' };
+  }
+
+  return {
+    ok: true,
+    groupId: groupId,
+    groupName: getGroupDisplayName(groupId, false),
+    members: formatGroupMembersList(groupId)
+  };
+}
+
+function apiBatchUpdateGroupMembers(groupId, userId, updates) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
+  const user = requireActiveGroupMember(groupId, userId);
+  const auth = getUserCapabilitiesForGroup(groupId, user);
+  if (!auth.capabilities.canManageMembers) {
+    return { ok: false, errorCode: 'FORBIDDEN', message: '您沒有管理群組成員的權限' };
+  }
+
+  if (!Array.isArray(updates)) {
+    return { ok: false, errorCode: 'INVALID_PARAMS', message: '缺少有效的成員更新清單' };
+  }
+
+  const updateRes = batchUpdateGroupMembers(groupId, updates);
+  if (!updateRes.ok) {
+    return updateRes;
+  }
+
+  const refreshedUser = getUser(groupId, userId) || user;
+  const refreshedAuth = getUserCapabilitiesForGroup(groupId, refreshedUser);
+  const currentUser = {
+    userId: refreshedUser.userId,
+    displayName: refreshedUser.displayName,
+    role: refreshedUser.role,
+    avatarEmoji: refreshedUser.avatarEmoji || '',
+    isAdmin: refreshedAuth.isAdmin,
+    isGroupAdmin: refreshedAuth.isGroupAdmin,
+    capabilities: refreshedAuth.capabilities
+  };
+
+  return {
+    ok: true,
+    updatedCount: updateRes.updatedCount,
+    groupId: groupId,
+    groupName: getGroupDisplayName(groupId, false),
+    members: formatGroupMembersList(groupId),
+    currentUser: currentUser
+  };
+}
+
+function apiSyncGroupName(groupId, userId) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
+  const user = requireActiveGroupMember(groupId, userId);
+  const auth = getUserCapabilitiesForGroup(groupId, user);
+  if (!auth.capabilities.canSyncGroupInfo) {
+    return { ok: false, errorCode: 'FORBIDDEN', message: '您沒有同步群組名稱的權限' };
+  }
+
+  const syncRes = syncGroupName(groupId);
+  return {
+    ok: true,
+    groupId: groupId,
+    groupName: syncRes.groupName,
+    synced: Boolean(syncRes.synced)
+  };
 }
