@@ -606,11 +606,12 @@ function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, 
       });
     }
 
-    // 學生開課跨群組嚴格防撞（僅比對他群 BOOKED，關閉/封鎖時段不檢查）
+    // 學生開課跨群組嚴格防撞（僅比對他群 BOOKED，關閉/封鎖時段不檢查；迴圈外預先讀取一次群組清單）
     const openingConflicts = [];
-    (changes || []).forEach(ch => {
-      if (!ch || (ch.status !== 'OPEN' && ch.status !== 'BOOKED')) return;
-      const found = findCrossGroupConflicts(user.userId, groupId, ch.date, Number(ch.hour), data);
+    const openingChanges = (changes || []).filter(ch => ch && (ch.status === 'OPEN' || ch.status === 'BOOKED'));
+    const studentActiveGroups = openingChanges.length > 0 ? getUserActiveGroups(user.userId) : [];
+    openingChanges.forEach(ch => {
+      const found = findCrossGroupConflicts(user.userId, groupId, ch.date, Number(ch.hour), data, studentActiveGroups);
       if (found.length > 0) {
         found.forEach(c => openingConflicts.push(c));
       }
@@ -1556,11 +1557,12 @@ function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRu
       };
     }
 
-    // 學生課表匯入跨群組嚴格防撞（僅比對他群 BOOKED）
+    // 學生課表匯入跨群組嚴格防撞（僅比對他群 BOOKED；迴圈外預先讀取一次群組清單）
     const importConflicts = [];
-    parsedSlots.forEach(ps => {
-      if (ps.status !== 'OPEN' && ps.status !== 'BOOKED') return;
-      const found = findCrossGroupConflicts(user.userId, groupId, ps.date, Number(ps.hour), sheetData);
+    const importCheckSlots = parsedSlots.filter(ps => ps.status === 'OPEN' || ps.status === 'BOOKED');
+    const studentActiveGroups = importCheckSlots.length > 0 ? getUserActiveGroups(user.userId) : [];
+    importCheckSlots.forEach(ps => {
+      const found = findCrossGroupConflicts(user.userId, groupId, ps.date, Number(ps.hour), sheetData, studentActiveGroups);
       if (found.length > 0) {
         found.forEach(c => importConflicts.push(c));
       }

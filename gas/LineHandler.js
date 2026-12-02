@@ -184,9 +184,32 @@ function handleTestPostback(groupId, event, replyFallbackId) {
   const action = params.action;
 
   if (action === 'test_run_all') {
-    const report = runSelfTests();
-    const text = safeFlexText(report && report.summaryText ? report.summaryText : '測試完成', '測試完成').slice(0, 4500);
-    replyMessages(event.replyToken, [{ type: 'text', text: text }], fallbackTo);
+    const cache = CacheService.getScriptCache();
+    const runLockKey = `test_run_all_lock_${groupId}`;
+    if (cache.get(runLockKey)) {
+      if (event.replyToken) {
+        replyMessages(event.replyToken, [{ type: 'text', text: '⏳ 沙盒全測已在執行中，請稍候自動推播結果（60 秒防重複觸發）。' }], fallbackTo);
+      }
+      return;
+    }
+    cache.put(runLockKey, '1', 60);
+
+    // 立即回覆確認，避免 runSelfTests 超過 LINE replyToken 30 秒有效期限而無回應
+    if (event.replyToken) {
+      replyMessages(event.replyToken, [{ type: 'text', text: '🧪 沙盒全測執行中，完成後將自動推播結果...' }], fallbackTo);
+    }
+
+    try {
+      const report = runSelfTests();
+      const text = safeFlexText(report && report.summaryText ? report.summaryText : '測試完成', '測試完成').slice(0, 4500);
+      pushMessages(fallbackTo, [{ type: 'text', text: text }]);
+    } catch (err) {
+      const errMsg = (err && err.message) ? err.message : String(err);
+      logError(groupId, 'test_run_all', err.toString(), (err && err.stack) ? String(err.stack) : '');
+      pushMessages(fallbackTo, [{ type: 'text', text: `❌ 沙盒全測執行發生例外：${errMsg.slice(0, 500)}` }]);
+    } finally {
+      cache.remove(runLockKey);
+    }
     return;
   }
 

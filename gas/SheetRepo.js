@@ -558,14 +558,17 @@ function getUserBusySlotsInOtherGroups(userId, excludeGroupId, yearMonth, preloa
   return busyMap;
 }
 
-function findCrossGroupConflicts(userId, excludeGroupId, dateStr, hour, preloadedSchedulesData) {
+function findCrossGroupConflicts(userId, excludeGroupId, dateStr, hour, preloadedSchedulesData, preloadedActiveGroups) {
   const cleanUserId = String(userId || '').trim();
   const cleanExclude = String(excludeGroupId || '').trim();
   const targetDate = formatDateCell(dateStr);
   const targetHour = Number(hour);
   if (!cleanUserId || !targetDate || isNaN(targetHour)) return [];
 
-  const activeGroups = getUserActiveGroups(cleanUserId).filter(g => (
+  const sourceGroups = Array.isArray(preloadedActiveGroups)
+    ? preloadedActiveGroups
+    : getUserActiveGroups(cleanUserId);
+  const activeGroups = sourceGroups.filter(g => (
     g && g.groupId && g.groupId !== cleanExclude && g.role && g.role !== 'pending'
   ));
   if (activeGroups.length === 0) return [];
@@ -743,8 +746,13 @@ function verifyLiffIdToken(idToken) {
 // ==========================================
 // 群組實體化、LINE Group Summary API 與真實名稱快取
 // ==========================================
+function isSandboxGroupId(groupId) {
+  const gid = String(groupId || '').trim();
+  return gid.startsWith('__E2E_SANDBOX') || gid.startsWith('TEST_GROUP_') || gid.startsWith('__TEST_');
+}
+
 function fetchLineGroupSummary(groupId) {
-  if (!groupId) return null;
+  if (!groupId || isSandboxGroupId(groupId)) return null;
   try {
     const url = `https://api.line.me/v2/bot/group/${encodeURIComponent(groupId)}/summary`;
     const res = UrlFetchApp.fetch(url, {
@@ -852,6 +860,8 @@ function getGroupDisplayName(groupId, forceRefresh) {
     return rec.groupName;
   }
 
+  // 負快取（TTL 600 秒）：避免 LINE API 失敗或沙盒假群組反覆重讀 Groups 表與重打外部 API
+  cache.put(nameKey, fallback, 600);
   return fallback;
 }
 
@@ -1618,6 +1628,7 @@ function markUserLeft(groupId, userId) {
 }
 
 function fetchGroupMemberName(groupId, userId) {
+  if (isSandboxGroupId(groupId)) return '群組成員';
   try {
     const url = `https://api.line.me/v2/bot/group/${groupId}/member/${userId}`;
     const res = UrlFetchApp.fetch(url, {

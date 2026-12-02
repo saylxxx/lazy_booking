@@ -46,13 +46,17 @@ function runSelfTests() {
   }
 
   function runCase(id, name, fn) {
+    const caseStart = Date.now();
     try {
       fn();
-      results.push({ id: id, name: name, ok: true, error: '' });
+      const durationMs = Date.now() - caseStart;
+      results.push({ id: id, name: name, ok: true, error: '', durationMs: durationMs });
+      Logger.log(`✅ Test ${id} (${name}) PASS (${durationMs}ms)`);
     } catch (err) {
+      const durationMs = Date.now() - caseStart;
       const errMsg = (err && err.message) ? err.message : String(err);
-      results.push({ id: id, name: name, ok: false, error: errMsg });
-      Logger.log(`❌ Test ${id} (${name}) FAILED: ${errMsg}`);
+      results.push({ id: id, name: name, ok: false, error: errMsg, durationMs: durationMs });
+      Logger.log(`❌ Test ${id} (${name}) FAILED (${durationMs}ms): ${errMsg}`);
     }
   }
 
@@ -965,13 +969,21 @@ function runSelfTests() {
   const failedItems = results.filter(r => !r.ok);
   const failed = failedItems.length;
   const ok = failed === 0 && total === 27;
-  const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+  const elapsedMs = Date.now() - startedAt;
+  const elapsedSec = (elapsedMs / 1000).toFixed(1);
+  const slowestTop3 = results
+    .slice()
+    .sort((a, b) => (b.durationMs || 0) - (a.durationMs || 0))
+    .slice(0, 3);
+  const slowestText = slowestTop3
+    .map(item => `Test ${item.id}（${item.name}，${item.durationMs}ms）`)
+    .join('、');
 
   const lines = [
     '🧪 後端自動化測試報告',
     ok
-      ? `✅ 結果：${passed}/${total} 全部通過（耗時 ${elapsedSec}s）`
-      : `❌ 結果：${passed}/${total} 通過，${failed} 項失敗（耗時 ${elapsedSec}s）`
+      ? `✅ 結果：${passed}/${total} 全部通過（總耗時 ${elapsedSec}s）`
+      : `❌ 結果：${passed}/${total} 通過，${failed} 項失敗（總耗時 ${elapsedSec}s）`
   ];
 
   if (ok) {
@@ -981,14 +993,20 @@ function runSelfTests() {
     lines.push('• Test 16～17：能力映射隔離、虛擬替身與雙鎖防呆 PASS');
     lines.push('• Test 18～24：群組登記、靜默入列、RBAC 成員管理、防污染與 Backup PASS');
     lines.push('• Test 25～27：跨群組個人總課表、雙向嚴格防撞與 myBusySlots 防污染 PASS');
+    if (slowestText) {
+      lines.push(`⏱️ 最慢前 3 項：${slowestText}`);
+    }
     lines.push('🧹 測試資料已全數自動清除');
-    Logger.log(`🎉 ALL ${total} SELF-TESTS PASSED!`);
+    Logger.log(`🎉 ALL ${total} SELF-TESTS PASSED in ${elapsedMs}ms!`);
   } else {
     lines.push('失敗項目：');
     failedItems.forEach(item => {
       lines.push(`• Test ${item.id}（${item.name}）：${item.error}`);
     });
-    Logger.log(`⚠️ SELF-TESTS COMPLETED WITH ${failed} FAILURE(S).`);
+    if (slowestText) {
+      lines.push(`⏱️ 最慢前 3 項：${slowestText}`);
+    }
+    Logger.log(`⚠️ SELF-TESTS COMPLETED WITH ${failed} FAILURE(S) in ${elapsedMs}ms.`);
   }
 
   const summaryText = lines.join('\n');
@@ -999,6 +1017,8 @@ function runSelfTests() {
     passed: passed,
     failed: failed,
     total: total,
+    elapsedMs: elapsedMs,
+    slowestTop3: slowestTop3,
     summaryText: summaryText
   };
 }
