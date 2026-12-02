@@ -8,6 +8,8 @@ function runSelfTests() {
   const SANDBOX_GID = '__E2E_SANDBOX__';
   const SANDBOX_SOLO_GID = '__E2E_SANDBOX_SOLO__';
   const SANDBOX_REG_GID = '__E2E_SANDBOX_RBAC__';
+  const SANDBOX_CROSS_G1 = '__E2E_SANDBOX_CROSS_1__';
+  const SANDBOX_CROSS_G2 = '__E2E_SANDBOX_CROSS_2__';
   const STU_ID = 'U_TEST_STU';
   const TR1_ID = 'U_TEST_TR1';
   const TR2_ID = 'U_TEST_TR2';
@@ -22,6 +24,10 @@ function runSelfTests() {
   const REG_MEMBER_2 = '__SIM_REG_M2__';
   const REG_MEMBER_3 = '__SIM_REG_M3__';
   const REG_PENDING = '__SIM_REG_PENDING__';
+  const CROSS_HYBRID_UID = '__SIM_CROSS_HYBRID__';
+  const CROSS_STU_B = '__SIM_CROSS_STU_B__';
+  const CROSS_TR_1 = '__SIM_CROSS_TR1__';
+  const CROSS_TR_2 = '__SIM_CROSS_TR2__';
 
   const results = [];
 
@@ -65,6 +71,8 @@ function runSelfTests() {
   cleanupGroupData(SANDBOX_GID);
   cleanupGroupData(SANDBOX_SOLO_GID);
   cleanupGroupData(SANDBOX_REG_GID);
+  cleanupGroupData(SANDBOX_CROSS_G1);
+  cleanupGroupData(SANDBOX_CROSS_G2);
   clearUserPreferredGroup(MULTI_UID);
   clearUserPreferredGroup(NO_GRP_UID);
 
@@ -753,18 +761,196 @@ function runSelfTests() {
     } finally {
       cleanupGroupData(SANDBOX_REG_GID);
     }
+
+    // ==========================================
+    // Task 07 新增沙盒測試（Test 25～27：跨群組個人總課表、雙向嚴格防撞與 myBusySlots 快取防污染）
+    // ==========================================
+    try {
+      ensureDefaultCourses(SANDBOX_CROSS_G1);
+      ensureDefaultCourses(SANDBOX_CROSS_G2);
+      upsertUser(SANDBOX_CROSS_G1, CROSS_HYBRID_UID, '跨群混合者', 'student', 'active', true, true);
+      upsertUser(SANDBOX_CROSS_G1, CROSS_TR_1, '跨群教練1', 'trainer', 'active', true, false);
+      upsertUser(SANDBOX_CROSS_G2, CROSS_STU_B, '跨群學生B', 'student', 'active', true, true);
+      upsertUser(SANDBOX_CROSS_G2, CROSS_HYBRID_UID, '跨群混合者', 'trainer', 'active', true, false);
+      upsertUser(SANDBOX_CROSS_G2, CROSS_TR_2, '跨群教練2', 'trainer', 'active', true, false);
+
+      // 測試 25：跨群組個人總課表聚合與舊資料相容測試
+      runCase(25, '跨群組個人總課表聚合與舊資料相容', () => {
+        // G1：1 筆 student_ids 為空的舊格式 BOOKED 課（12/05 19:00）＋ 1 筆明確帶 student_ids 的 BOOKED 課（12/06 10:00）
+        upsertScheduleRow(SANDBOX_CROSS_G1, {
+          date: '2026-12-05',
+          hour: 19,
+          status: 'BOOKED',
+          trainerId: CROSS_TR_1,
+          trainerName: '跨群教練1',
+          studentIds: ''
+        });
+        upsertScheduleRow(SANDBOX_CROSS_G1, {
+          date: '2026-12-06',
+          hour: 10,
+          status: 'BOOKED',
+          trainerId: CROSS_TR_1,
+          trainerName: '跨群教練1',
+          studentIds: CROSS_HYBRID_UID
+        });
+        // G2：1 筆該帳號為教練的 BOOKED 課，刻意與 G1 12/05 19:00 撞課
+        upsertScheduleRow(SANDBOX_CROSS_G2, {
+          date: '2026-12-05',
+          hour: 19,
+          status: 'BOOKED',
+          trainerId: CROSS_HYBRID_UID,
+          trainerName: '跨群混合者',
+          studentIds: CROSS_STU_B
+        });
+
+        const personal = apiGetPersonalSchedule(CROSS_HYBRID_UID, '2026-12');
+        assert(personal.ok === true && Array.isArray(personal.items) && personal.items.length === 3, '25. 個人總課表應彙整跨 2 群組共 3 筆課程');
+        assert(
+          personal.summary.totalBooked === 3 &&
+          personal.summary.asStudentCount === 2 &&
+          personal.summary.asTrainerCount === 1 &&
+          personal.summary.conflictCount === 1,
+          '25. 統計數應為 total=3, student=2, trainer=1, conflict=1'
+        );
+        const conflictItems = personal.items.filter(it => it.hasConflict === true);
+        assert(conflictItems.length === 2, '25. 撞課的 2 筆紀錄皆須標記 hasConflict: true');
+        assert(personal.conflictSlots.includes('2026-12-05_19'), '25. conflictSlots 應包含 2026-12-05_19');
+      });
+
+      // 測試 26：雙向跨群組撞課嚴格禁止測試（教練自撞、改期撞課、學生開課撞課、雙群 OPEN 搶課連帶擋下）
+      runCase(26, '雙向跨群組撞課嚴格禁止與學生連帶檢查', () => {
+        // 26a. 教練自撞：G2 開放 12/06 10:00（CROSS_HYBRID_UID 在 G1 已有課）-> 教練認領被擋下且維持 OPEN
+        const g2Open = apiSaveStudentMonthChanges(
+          SANDBOX_CROSS_G2,
+          CROSS_STU_B,
+          '2026-12',
+          {},
+          2,
+          [
+            { date: '2026-12-06', hour: 10, status: 'OPEN' },
+            { date: '2026-12-07', hour: 10, status: 'OPEN' }
+          ],
+          false,
+          true
+        );
+        assert(g2Open.ok === true, '26a. G2 學生開放未撞課時段應成功');
+
+        const trainerBlocked = apiBookSlot(SANDBOX_CROSS_G2, CROSS_HYBRID_UID, '跨群混合者', '2026-12', '2026-12-06', 10, true);
+        assert(
+          trainerBlocked.ok === false &&
+          trainerBlocked.errorCode === 'CROSS_GROUP_CONFLICT' &&
+          trainerBlocked.conflictTarget === 'trainer' &&
+          Array.isArray(trainerBlocked.conflicts) && trainerBlocked.conflicts.length > 0,
+          '26a. 教練自撞必須回傳 CROSS_GROUP_CONFLICT (conflictTarget: trainer)'
+        );
+        const g2AfterDeny = apiGetMonthData(SANDBOX_CROSS_G2, CROSS_STU_B, '跨群學生B', '2026-12', false);
+        assert(g2AfterDeny.slots['2026-12-06_10'].status === 'OPEN', '26a. 被擋下後該時段須維持 OPEN');
+
+        // 26b. 教練改期撞課防繞過：先正常認領 12/07 10:00，再企圖改期至衝突的 12/06 10:00 -> 被擋下
+        const normalBook = apiBookSlot(SANDBOX_CROSS_G2, CROSS_HYBRID_UID, '跨群混合者', '2026-12', '2026-12-07', 10, true);
+        assert(normalBook.ok === true, '26b. 未撞課時段 12/07 10:00 認領應成功');
+        const reschedBlocked = apiCancelOrRescheduleSlot(SANDBOX_CROSS_G2, CROSS_HYBRID_UID, '跨群混合者', '2026-12', '2026-12-07', 10, '2026-12-06', 10, true);
+        assert(
+          reschedBlocked.ok === false &&
+          reschedBlocked.errorCode === 'CROSS_GROUP_CONFLICT' &&
+          reschedBlocked.conflictTarget === 'trainer',
+          '26b. 透過改期移至衝突時段亦必須回傳 CROSS_GROUP_CONFLICT'
+        );
+
+        // 26c. 學生開課防撞：將 CROSS_STU_B 也加入 G1 為學生，嘗試於 G1 開放 12/07 10:00（他在 G2 已 BOOKED）-> 被擋下
+        upsertUser(SANDBOX_CROSS_G1, CROSS_STU_B, '跨群學生B', 'student', 'active', true, false);
+        const stuOpenBlocked = apiSaveStudentMonthChanges(
+          SANDBOX_CROSS_G1,
+          CROSS_STU_B,
+          '2026-12',
+          {},
+          2,
+          [{ date: '2026-12-07', hour: 10, status: 'OPEN' }],
+          false,
+          true
+        );
+        assert(
+          stuOpenBlocked.ok === false &&
+          stuOpenBlocked.errorCode === 'CROSS_GROUP_CONFLICT' &&
+          stuOpenBlocked.conflictTarget === 'self',
+          '26c. 學生開課與他群 BOOKED 重疊必須回傳 CROSS_GROUP_CONFLICT (conflictTarget: self)'
+        );
+
+        // 26d. 雙群同時 OPEN 允許，但 G1 先被認領為 BOOKED 後，G2 無課教練認領同時段須因學生撞課被擋下
+        const openG1 = apiSaveStudentMonthChanges(
+          SANDBOX_CROSS_G1,
+          CROSS_STU_B,
+          '2026-12',
+          {},
+          2,
+          [{ date: '2026-12-08', hour: 15, status: 'OPEN' }],
+          false,
+          true
+        );
+        const openG2 = apiSaveStudentMonthChanges(
+          SANDBOX_CROSS_G2,
+          CROSS_STU_B,
+          '2026-12',
+          {},
+          2,
+          [{ date: '2026-12-08', hour: 15, status: 'OPEN' }],
+          false,
+          true
+        );
+        assert(openG1.ok === true && openG2.ok === true, '26d. 雙群同時開放 OPEN 不視為撞課，皆應成功');
+
+        const g1Booked = apiBookSlot(SANDBOX_CROSS_G1, CROSS_TR_1, '跨群教練1', '2026-12', '2026-12-08', 15, true);
+        assert(g1Booked.ok === true, '26d. G1 教練先認領 12/08 15:00 應成功');
+
+        const g2StudentBlocked = apiBookSlot(SANDBOX_CROSS_G2, CROSS_TR_2, '跨群教練2', '2026-12', '2026-12-08', 15, true);
+        assert(
+          g2StudentBlocked.ok === false &&
+          g2StudentBlocked.errorCode === 'CROSS_GROUP_CONFLICT' &&
+          g2StudentBlocked.conflictTarget === 'student',
+          '26d. 即使 G2 教練本人無課，因該時段學生在 G1 已有課須回傳 CROSS_GROUP_CONFLICT (conflictTarget: student)'
+        );
+      });
+
+      // 測試 27：myBusySlots 動態注入與快取防污染測試
+      runCase(27, 'myBusySlots 動態注入與共享快取防污染', () => {
+        invalidateMonthCache(SANDBOX_CROSS_G2, '2026-12', { includeAdjacent: true });
+        const qHybrid = apiGetMonthData(SANDBOX_CROSS_G2, CROSS_HYBRID_UID, '跨群混合者', '2026-12', false);
+        assert(qHybrid._cacheHit === false, '27. 首次查詢應建立群組共享快取');
+        assert(
+          qHybrid.myBusySlots &&
+          Array.isArray(qHybrid.myBusySlots['2026-12-06_10']) &&
+          qHybrid.myBusySlots['2026-12-06_10'].some(b => b.groupId === SANDBOX_CROSS_G1),
+          '27. 回傳的 myBusySlots 應包含他在 G1 的已排時段 2026-12-06_10'
+        );
+
+        const rawCacheStr = CacheService.getScriptCache().get(getMonthCacheKey(SANDBOX_CROSS_G2, '2026-12')) || '';
+        assert(rawCacheStr.length > 0 && rawCacheStr.indexOf('myBusySlots') === -1, '27. cal_month_* 共享快取字串絕不可包含 myBusySlots');
+
+        const qOtherTrainer = apiGetMonthData(SANDBOX_CROSS_G2, CROSS_TR_2, '跨群教練2', '2026-12', false);
+        assert(qOtherTrainer._cacheHit === true, '27. 其他成員查詢同月份應命中共享快取');
+        assert(
+          qOtherTrainer.myBusySlots && Object.keys(qOtherTrainer.myBusySlots).length === 0,
+          '27. 其他成員命中共享快取時不可污染取得前一位使用者的 myBusySlots'
+        );
+      });
+    } finally {
+      cleanupGroupData(SANDBOX_CROSS_G1);
+      cleanupGroupData(SANDBOX_CROSS_G2);
+    }
   } finally {
     cleanupGroupData(TEST_GID);
     cleanupGroupData(TEST_GID_2);
     cleanupGroupData(SANDBOX_GID);
     cleanupGroupData(SANDBOX_SOLO_GID);
     cleanupGroupData(SANDBOX_REG_GID);
+    cleanupGroupData(SANDBOX_CROSS_G1);
+    cleanupGroupData(SANDBOX_CROSS_G2);
     clearUserPreferredGroup(MULTI_UID);
     clearUserPreferredGroup(NO_GRP_UID);
     const logSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.LOGS);
     if (logSheet) {
       const lData = logSheet.getDataRange().getValues();
-      const targetGroupIds = [TEST_GID, TEST_GID_2, SANDBOX_GID, SANDBOX_SOLO_GID, SANDBOX_REG_GID];
+      const targetGroupIds = [TEST_GID, TEST_GID_2, SANDBOX_GID, SANDBOX_SOLO_GID, SANDBOX_REG_GID, SANDBOX_CROSS_G1, SANDBOX_CROSS_G2];
       for (let i = lData.length - 1; i >= 1; i--) {
         if (targetGroupIds.includes(lData[i][1])) {
           logSheet.deleteRow(i + 1);
@@ -778,7 +964,7 @@ function runSelfTests() {
   const passed = results.filter(r => r.ok).length;
   const failedItems = results.filter(r => !r.ok);
   const failed = failedItems.length;
-  const ok = failed === 0 && total === 24;
+  const ok = failed === 0 && total === 27;
   const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
 
   const lines = [
@@ -794,6 +980,7 @@ function runSelfTests() {
     lines.push('• Test 13～15：多角色沙盒權限與搶課衝突 PASS');
     lines.push('• Test 16～17：能力映射隔離、虛擬替身與雙鎖防呆 PASS');
     lines.push('• Test 18～24：群組登記、靜默入列、RBAC 成員管理、防污染與 Backup PASS');
+    lines.push('• Test 25～27：跨群組個人總課表、雙向嚴格防撞與 myBusySlots 防污染 PASS');
     lines.push('🧹 測試資料已全數自動清除');
     Logger.log(`🎉 ALL ${total} SELF-TESTS PASSED!`);
   } else {

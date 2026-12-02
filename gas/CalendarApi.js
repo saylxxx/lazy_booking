@@ -156,6 +156,7 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump, inclu
       weeklyLimits: {},
       slots: {},
       dayNotes: {},
+      myBusySlots: {},
       _cacheHit: false
     };
   }
@@ -241,6 +242,11 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump, inclu
     }
   }
 
+  // 個人跨群組忙碌時段（動態注入，嚴禁寫入群組共享快取 cal_month_*）
+  const myBusySlots = (user.role === 'student' || user.role === 'trainer')
+    ? getUserBusySlotsInOtherGroups(user.userId, groupId, targetMonth, preloadedData)
+    : {};
+
   const result = {
     ok: true,
     activeGroupId: groupId,
@@ -256,6 +262,7 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump, inclu
     weeklyLimits: shared.weeklyLimits,
     slots: shared.slots,
     dayNotes: shared.dayNotes,
+    myBusySlots: myBusySlots,
     _cacheHit: cacheHit
   };
 
@@ -599,6 +606,25 @@ function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, 
       });
     }
 
+    // 學生開課跨群組嚴格防撞（僅比對他群 BOOKED，關閉/封鎖時段不檢查）
+    const openingConflicts = [];
+    (changes || []).forEach(ch => {
+      if (!ch || (ch.status !== 'OPEN' && ch.status !== 'BOOKED')) return;
+      const found = findCrossGroupConflicts(user.userId, groupId, ch.date, Number(ch.hour), data);
+      if (found.length > 0) {
+        found.forEach(c => openingConflicts.push(c));
+      }
+    });
+    if (openingConflicts.length > 0) {
+      return {
+        ok: false,
+        errorCode: 'CROSS_GROUP_CONFLICT',
+        conflictTarget: 'self',
+        message: '您在同時段於其他群組已有排課，無法開放此時段',
+        conflicts: openingConflicts
+      };
+    }
+
     if (dailyMax !== undefined && dailyMax !== null) {
       updateDailyMax(groupId, targetDailyMax);
     }
@@ -694,7 +720,7 @@ function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, 
             '未定',
             now,
             '',
-            ''
+            formatStudentIds([user.userId])
           ]);
         }
       });
@@ -891,6 +917,13 @@ function apiBookSlot(groupId, userId, displayName, monthStr, dateStr, hour, sile
     }
 
     const oldRow = data[targetIdx];
+
+    // 雙向跨群組嚴格禁止撞課（不接受任何 forceConflict 繞過）
+    const crossBlock = checkBookingCrossGroupConflict(groupId, user.userId, oldRow, dateStr, Number(hour), data);
+    if (crossBlock) {
+      return crossBlock;
+    }
+
     const now = new Date();
     const undoEntries = [{
       key: `${dateStr}_${hour}`,
@@ -913,7 +946,8 @@ function apiBookSlot(groupId, userId, displayName, monthStr, dateStr, hour, sile
       trainerName: user.displayName,
       courseName: '未定',
       updatedAt: now,
-      deductedTxId: oldRow[9] || ''
+      deductedTxId: oldRow[9] || '',
+      studentIds: oldRow[10] || ''
     }, { sheet: sheet, data: data, lastCol: numCols });
 
     const affectedMonths = getAffectedMonthsForDate(dateStr);
@@ -1045,6 +1079,13 @@ function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDa
       }
 
       const newRowBefore = data[newIdx];
+
+      // 改期目標時段雙向跨群組嚴格禁止撞課（不接受任何 forceConflict 繞過）
+      const reschedCrossBlock = checkBookingCrossGroupConflict(groupId, trainerId, newRowBefore, newDateStr, Number(newHour), data);
+      if (reschedCrossBlock) {
+        return reschedCrossBlock;
+      }
+
       undoEntries.push({
         key: `${oldDateStr}_${oldHour}`,
         date: oldDateStr,
@@ -1077,7 +1118,8 @@ function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDa
         trainerName: '',
         courseName: '未定',
         updatedAt: now,
-        deductedTxId: oldRow[9] || ''
+        deductedTxId: oldRow[9] || '',
+        studentIds: oldRow[10] || ''
       }, ctx);
 
       const newUpsert = upsertScheduleRow(groupId, {
@@ -1089,7 +1131,8 @@ function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDa
         trainerName: trainerName,
         courseName: '未定',
         updatedAt: now,
-        deductedTxId: newRowBefore[9] || ''
+        deductedTxId: newRowBefore[9] || '',
+        studentIds: newRowBefore[10] || ''
       }, ctx);
 
       updatedSlots.push({
@@ -1148,7 +1191,8 @@ function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDa
         trainerName: '',
         courseName: '未定',
         updatedAt: now,
-        deductedTxId: oldRow[9] || ''
+        deductedTxId: oldRow[9] || '',
+        studentIds: oldRow[10] || ''
       }, ctx);
 
       updatedSlots.push({
@@ -1512,6 +1556,37 @@ function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRu
       };
     }
 
+    // 學生課表匯入跨群組嚴格防撞（僅比對他群 BOOKED）
+    const importConflicts = [];
+    parsedSlots.forEach(ps => {
+      if (ps.status !== 'OPEN' && ps.status !== 'BOOKED') return;
+      const found = findCrossGroupConflicts(user.userId, groupId, ps.date, Number(ps.hour), sheetData);
+      if (found.length > 0) {
+        found.forEach(c => importConflicts.push(c));
+      }
+    });
+    if (importConflicts.length > 0) {
+      if (dryRun) {
+        const conflictMsgs = importConflicts.map(c => `${formatShortDate(c.date)} ${padHour(c.hour)} 與他群「${c.groupName}」已排課程撞課`);
+        return {
+          valid: false,
+          errorCode: 'CROSS_GROUP_CONFLICT',
+          conflictTarget: 'self',
+          conflicts: importConflicts,
+          errors: conflictMsgs,
+          warnings: warnings,
+          summary: `檢核發現 ${importConflicts.length} 項跨群組撞課衝突，尚未寫入任何資料`
+        };
+      }
+      return {
+        ok: false,
+        errorCode: 'CROSS_GROUP_CONFLICT',
+        conflictTarget: 'self',
+        message: '您在同時段於其他群組已有排課，無法開放此時段',
+        conflicts: importConflicts
+      };
+    }
+
     if (dryRun) {
       const bookedCount = parsedSlots.filter(x => x.status === 'BOOKED').length;
       const openCount = parsedSlots.filter(x => x.status === 'OPEN').length;
@@ -1721,5 +1796,76 @@ function apiSyncGroupName(groupId, userId) {
     groupId: groupId,
     groupName: syncRes.groupName,
     synced: Boolean(syncRes.synced)
+  };
+}
+
+// ==========================================
+// 8.6 跨群組個人總課表與雙向撞課阻擋核心（Task 07）
+// ==========================================
+function resolveSlotAssociatedStudentIds(groupId, slotRow) {
+  const explicit = parseStudentIds(slotRow && slotRow[10]);
+  if (explicit.length > 0) {
+    return explicit.filter(id => id !== TEST_DUMMY_STUDENT_ID);
+  }
+  return getGroupStudents(groupId)
+    .map(s => s.userId)
+    .filter(id => id && id !== TEST_DUMMY_STUDENT_ID);
+}
+
+function checkBookingCrossGroupConflict(groupId, trainerUserId, targetSlotRow, dateStr, hour, sheetData) {
+  // 1. 檢查教練自己在其他群組是否已有 BOOKED 課程
+  const trainerConflicts = findCrossGroupConflicts(trainerUserId, groupId, dateStr, hour, sheetData);
+  if (trainerConflicts.length > 0) {
+    return {
+      ok: false,
+      errorCode: 'CROSS_GROUP_CONFLICT',
+      conflictTarget: 'trainer',
+      message: '您在同時段於其他群組已有排課，無法重複預約',
+      conflicts: trainerConflicts
+    };
+  }
+
+  // 2. 檢查該時段關聯學生在其他群組是否已有 BOOKED 課程
+  const studentIds = resolveSlotAssociatedStudentIds(groupId, targetSlotRow);
+  const studentConflicts = [];
+  for (let i = 0; i < studentIds.length; i++) {
+    const stuId = studentIds[i];
+    if (!stuId || stuId === trainerUserId) continue;
+    const found = findCrossGroupConflicts(stuId, groupId, dateStr, hour, sheetData);
+    if (found.length > 0) {
+      found.forEach(c => studentConflicts.push(c));
+    }
+  }
+  if (studentConflicts.length > 0) {
+    return {
+      ok: false,
+      errorCode: 'CROSS_GROUP_CONFLICT',
+      conflictTarget: 'student',
+      message: '該時段學生於其他群組已有排課，無法預約',
+      conflicts: studentConflicts
+    };
+  }
+
+  return null;
+}
+
+function apiGetPersonalSchedule(userId, yearMonth) {
+  if (!userId) {
+    return {
+      ok: false,
+      errorCode: 'AUTH_INVALID_TOKEN',
+      message: '登入已過期，請重新驗證'
+    };
+  }
+  const targetYm = yearMonth || Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+  const groups = getUserActiveGroups(userId);
+  const result = getUserCrossGroupSchedules(userId, targetYm, { includeOpen: false });
+  return {
+    ok: true,
+    yearMonth: result.yearMonth,
+    groups: groups,
+    items: result.items,
+    conflictSlots: result.conflictSlots,
+    summary: result.summary
   };
 }

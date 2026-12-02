@@ -31,6 +31,7 @@
     <div id="topbarTabs" class="tabs">
       <button id="tabOverview" class="tab-btn" onclick="switchTab('overview')">📋 排課清單</button>
       <button id="tabCalendar" class="tab-btn active" onclick="switchTab('calendar')">📅 月曆視圖</button>
+      <button id="tabPersonal" class="tab-btn" onclick="switchTab('personal')">🌐 我的總課表</button>
     </div>
     <div id="topbarMonthNav" class="month-nav">
       <button id="btnPrevMonth" onclick="shiftMonth(-1)">◀ 上月</button>
@@ -67,6 +68,7 @@
       </p>
       <div class="pending-actions">
         <button id="btnPendingManageMembers" class="btn-primary" style="display:none;" onclick="openMembersModal()">👥 立即設定成員身分</button>
+        <button id="btnPendingPersonal" class="btn-secondary" style="display:none;" onclick="switchTab('personal')">🌐 我的總課表</button>
         <button id="btnPendingSwitchGroup" class="btn-secondary" style="display:none;" onclick="openGroupSelectModal()">🔀 切換其他群組</button>
       </div>
     </div>
@@ -112,6 +114,18 @@
       <div>日</div><div>一</div><div>二</div><div>三</div><div>四</div><div>五</div><div>六</div>
     </div>
     <div id="calGrid" class="cal-grid"></div>
+  </div>
+
+  <!-- 分頁 3：跨群組個人總課表（🌐 我的總課表） -->
+  <div id="viewPersonal" class="personal-wrap" style="display:none;">
+    <div id="personalSummary" class="personal-summary"></div>
+    <div id="personalFilters" class="personal-filters">
+      <button id="filterAll" class="filter-chip active" onclick="setPersonalFilter('all')">🌐 全部</button>
+      <button id="filterStudent" class="filter-chip" onclick="setPersonalFilter('student')">🎓 僅學生</button>
+      <button id="filterTrainer" class="filter-chip" onclick="setPersonalFilter('trainer')">🏋️ 僅教練</button>
+      <button id="filterConflict" class="filter-chip" onclick="setPersonalFilter('conflict')">⚠️ 僅看撞課</button>
+    </div>
+    <div id="personalList" class="personal-list"></div>
   </div>
 
   <!-- 學生底部儲存列 -->
@@ -270,6 +284,19 @@
       <div id="groupSelectList" class="group-list"></div>
       <div class="modal-actions modal-actions-top" id="groupSelectCloseWrap" style="display:none;">
         <button class="btn-cancel" onclick="closeModalById('groupSelectModalBg')">↩️ 關閉</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 跨群組撞課嚴格阻擋提示 Modal（嚴禁提供強制預約按鈕） -->
+  <div id="conflictModalBg" class="modal-bg" onclick="closeModals(event)">
+    <div class="modal conflict-modal" onclick="event.stopPropagation()">
+      <h3 id="conflictModalTitle">⛔ 您在同時段於其他群組已有排課</h3>
+      <p id="conflictModalDesc">系統已禁止跨群組撞課，請先調整原群組課程或改選其他時段：</p>
+      <div id="conflictList" class="conflict-list"></div>
+      <div class="modal-actions modal-actions-top">
+        <button id="btnConflictOpenPersonal" class="btn-primary" onclick="openPersonalFromConflictModal()">🌐 查看我的總課表</button>
+        <button id="btnConflictClose" class="btn-cancel" onclick="closeModalById('conflictModalBg')">↩️ 關閉</button>
       </div>
     </div>
   </div>

@@ -131,6 +131,25 @@ function handleCalendarApiPost(payload) {
     }
 
     const grpRes = resolveActiveGroupForUser(verifiedUserId, requestedGroupId);
+    if (action === 'getPersonalSchedule' || action === 'apiGetPersonalSchedule') {
+      // 允許在 NEED_SELECT（多群組尚未選定單一群組）時直接讀取個人跨群組總課表
+      const personalData = apiGetPersonalSchedule(verifiedUserId, payload.yearMonth || payload.monthStr);
+      if (personalData && personalData.ok === false && personalData.errorCode) {
+        return jsonResponse({
+          ok: false,
+          errorCode: personalData.errorCode,
+          message: personalData.message || '讀取個人總課表失敗',
+          error: personalData.message || '讀取個人總課表失敗'
+        });
+      }
+      return jsonResponse({
+        ok: true,
+        activeGroupId: grpRes.groupId || requestedGroupId || '',
+        groups: grpRes.groups || (personalData && personalData.groups) || [],
+        data: personalData
+      });
+    }
+
     if (grpRes.status === 'NO_GROUP') {
       return jsonResponse({
         ok: false,
@@ -233,12 +252,15 @@ function handleCalendarApiPost(payload) {
       return jsonResponse({ ok: true, needSelectGroup: true, groups: data.groups || [] });
     }
     if (data && data.ok === false && data.errorCode) {
-      return jsonResponse({
+      const errResp = {
         ok: false,
         errorCode: data.errorCode,
         message: data.message || '操作失敗',
         error: data.message || '操作失敗'
-      });
+      };
+      if (data.conflictTarget) errResp.conflictTarget = data.conflictTarget;
+      if (Array.isArray(data.conflicts)) errResp.conflicts = data.conflicts;
+      return jsonResponse(errResp);
     }
 
     const respObj = {

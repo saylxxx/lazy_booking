@@ -845,4 +845,280 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await expect(page.locator('#trainerControls')).toBeVisible();
     await expect(page.locator('#btnMembers')).toBeHidden();
   });
+
+  test('Case 11：「🌐 我的總課表」渲染、摘要統計、篩選器與撞課標示', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    const monthData = createBaseMonthData({ currentUser: MOCK_REGULAR_STUDENT });
+    const mockPersonalPayload = {
+      ok: true,
+      yearMonth: '2026-12',
+      groups: [
+        { groupId: MOCK_GROUP_ID, groupName: MOCK_GROUP_NAME, role: 'student', isGroupAdmin: false },
+        { groupId: MOCK_GROUP_ID_2, groupName: MOCK_GROUP_NAME_2, role: 'trainer', isGroupAdmin: false }
+      ],
+      items: [
+        {
+          scheduleId: 'SC_P1',
+          groupId: MOCK_GROUP_ID,
+          groupName: MOCK_GROUP_NAME,
+          date: '2026-12-05',
+          hour: 19,
+          status: 'BOOKED',
+          myRole: 'student',
+          trainerId: 'U_COACH_A',
+          trainerName: '重訓教練A',
+          studentIds: [MOCK_REGULAR_STUDENT.userId],
+          hasConflict: true
+        },
+        {
+          scheduleId: 'SC_P2',
+          groupId: MOCK_GROUP_ID_2,
+          groupName: MOCK_GROUP_NAME_2,
+          date: '2026-12-05',
+          hour: 19,
+          status: 'BOOKED',
+          myRole: 'trainer',
+          trainerId: MOCK_REGULAR_STUDENT.userId,
+          trainerName: '一般學生',
+          studentIds: ['U_OTHER_STU'],
+          hasConflict: true
+        },
+        {
+          scheduleId: 'SC_P3',
+          groupId: MOCK_GROUP_ID,
+          groupName: MOCK_GROUP_NAME,
+          date: '2026-12-08',
+          hour: 10,
+          status: 'BOOKED',
+          myRole: 'student',
+          trainerId: 'U_COACH_A',
+          trainerName: '重訓教練A',
+          studentIds: [MOCK_REGULAR_STUDENT.userId],
+          hasConflict: false
+        }
+      ],
+      conflictSlots: ['2026-12-05_19'],
+      summary: {
+        totalBooked: 3,
+        asStudentCount: 2,
+        asTrainerCount: 1,
+        conflictCount: 1
+      }
+    };
+
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(monthData))
+        });
+        return;
+      }
+      if (req.action === 'apiGetPersonalSchedule' || req.action === 'getPersonalSchedule') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(mockPersonalPayload))
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    await page.goto('/index.html');
+    await expect(page.locator('#loading')).toBeHidden();
+
+    // 切換至「🌐 我的總課表」分頁
+    await page.click('#tabPersonal');
+    await expect(page.locator('#viewPersonal')).toBeVisible();
+    await expect(page.locator('#studentControls')).toBeHidden();
+    await expect(page.locator('#viewCalendar')).toBeHidden();
+
+    // 驗證摘要統計徽章與卡片內容
+    await expect(page.locator('#personalSummary')).toContainText('共 3 堂');
+    await expect(page.locator('#personalSummary')).toContainText('🎓 學生 2');
+    await expect(page.locator('#personalSummary')).toContainText('🏋️ 教練 1');
+    await expect(page.locator('#personalSummary')).toContainText('⚠️ 撞課 1 處');
+    await expect(page.locator('#personalList .personal-item')).toHaveCount(3);
+    await expect(page.locator('#personalList')).toContainText(MOCK_GROUP_NAME);
+    await expect(page.locator('#personalList')).toContainText(MOCK_GROUP_NAME_2);
+    await expect(page.locator('#personalList .personal-item.has-conflict')).toHaveCount(2);
+
+    // 點擊「⚠️ 僅看撞課」篩選器：只保留撞課的 2 張卡片
+    await page.click('#filterConflict');
+    await expect(page.locator('#personalList .personal-item')).toHaveCount(2);
+    await expect(page.locator('#personalList .personal-item.has-conflict')).toHaveCount(2);
+
+    // 點擊「🏋️ 僅教練」篩選器：只保留 1 張教練卡片
+    await page.click('#filterTrainer');
+    await expect(page.locator('#personalList .personal-item')).toHaveCount(1);
+    await expect(page.locator('#personalList')).toContainText(MOCK_GROUP_NAME_2);
+  });
+
+  test('Case 12：群組月曆顯示他群忙碌提醒（myBusySlots）並事前阻擋', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    const monthData = createBaseMonthData({ currentUser: MOCK_TRAINER });
+    monthData.myBusySlots = {
+      '2026-12-10_10': [
+        {
+          groupId: MOCK_GROUP_ID_2,
+          groupName: MOCK_GROUP_NAME_2,
+          myRole: 'student',
+          trainerName: '外部教練'
+        }
+      ]
+    };
+
+    let bookCallCount = 0;
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(monthData))
+        });
+        return;
+      }
+      if (req.action === 'apiBookSlot' || req.action === 'bookSlot') {
+        bookCallCount++;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    await page.goto('/index.html');
+    await expect(page.locator('#loading')).toBeHidden();
+
+    // 排課清單應標示他群有課
+    const busySlot = page.locator('[data-slot-key="2026-12-10_10"]');
+    await expect(busySlot).toHaveClass(/other-busy/);
+    await expect(busySlot).toContainText(`⛔ 他群有課：${MOCK_GROUP_NAME_2}`);
+
+    // 點擊該衝突時段：前端直接跳撞課阻擋 Modal，不送出 apiBookSlot
+    await busySlot.click();
+    await expect(page.locator('#conflictModalBg')).toBeVisible();
+    await expect(page.locator('#conflictModalTitle')).toContainText('您在同時段於其他群組已有排課');
+    await expect(page.locator('#conflictList')).toContainText(MOCK_GROUP_NAME_2);
+    expect(bookCallCount).toBe(0);
+    await page.click('#btnConflictClose');
+    await expect(page.locator('#conflictModalBg')).toBeHidden();
+
+    // 切到月曆視圖：該日期格子應標記 .has-other-busy，開啟抽屜亦顯示他群有課
+    await page.click('#tabCalendar');
+    await expect(page.locator('.day-cell.has-other-busy')).toHaveCount(1);
+    await page.locator('.day-cell.has-other-busy').click();
+    await expect(page.locator('#dayModalBg')).toBeVisible();
+    await expect(page.locator('#daySlotList [data-slot-key="2026-12-10_10"]')).toContainText(`⛔ 他群有課：${MOCK_GROUP_NAME_2}`);
+  });
+
+  test('Case 13：預約撞課嚴格阻擋 Modal（依 conflictTarget 分流，嚴禁提供強制預約按鈕）', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    const monthData = createBaseMonthData({ currentUser: MOCK_TRAINER });
+    let bookCalls = 0;
+
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(monthData))
+        });
+        return;
+      }
+      if (req.action === 'apiBookSlot' || req.action === 'bookSlot') {
+        bookCalls++;
+        if (req.dateStr === '2026-12-10' && req.hour === 10) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json; charset=utf-8',
+            body: JSON.stringify({
+              ok: false,
+              errorCode: 'CROSS_GROUP_CONFLICT',
+              conflictTarget: 'student',
+              message: '該時段學生於其他群組已有排課，無法預約',
+              conflicts: [
+                {
+                  groupId: MOCK_GROUP_ID_2,
+                  groupName: MOCK_GROUP_NAME_2,
+                  myRole: 'student',
+                  date: '2026-12-10',
+                  hour: 10
+                }
+              ]
+            })
+          });
+          return;
+        }
+        if (req.dateStr === '2026-12-11' && req.hour === 14) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json; charset=utf-8',
+            body: JSON.stringify({
+              ok: false,
+              errorCode: 'CROSS_GROUP_CONFLICT',
+              conflictTarget: 'trainer',
+              message: '您在同時段於其他群組已有排課，無法重複預約',
+              conflicts: [
+                {
+                  groupId: MOCK_GROUP_ID_2,
+                  groupName: MOCK_GROUP_NAME_2,
+                  myRole: 'trainer',
+                  date: '2026-12-11',
+                  hour: 14
+                }
+              ]
+            })
+          });
+          return;
+        }
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    await page.goto('/index.html');
+    await expect(page.locator('#loading')).toBeHidden();
+
+    // 1. 學生端跨群組撞課（conflictTarget: 'student'）
+    await page.locator('[data-slot-key="2026-12-10_10"]').click();
+    await expect(page.locator('#conflictModalBg')).toBeVisible();
+    await expect(page.locator('#conflictModalTitle')).toHaveText('⛔ 該時段學生於其他群組已有排課');
+    await expect(page.locator('#conflictList')).toContainText(MOCK_GROUP_NAME_2);
+    // 嚴禁任何強制預約或覆寫按鈕（Modal 僅有「查看我的總課表」與「關閉」兩顆按鈕）
+    await expect(page.locator('#conflictModalBg button')).toHaveCount(2);
+    await expect(page.locator('#conflictModalBg')).not.toContainText('仍要預約');
+    await expect(page.locator('#conflictModalBg')).not.toContainText('強制');
+
+    await page.click('#btnConflictClose');
+    await expect(page.locator('#conflictModalBg')).toBeHidden();
+    // 關閉後絕不再送出第二次預約請求，且原時段回滾維持 OPEN
+    expect(bookCalls).toBe(1);
+    await expect(page.locator('[data-slot-key="2026-12-10_10"]')).toHaveClass(/open/);
+
+    // 2. 教練本人跨群組撞課（conflictTarget: 'trainer'）
+    await page.locator('[data-slot-key="2026-12-11_14"]').click();
+    await expect(page.locator('#conflictModalBg')).toBeVisible();
+    await expect(page.locator('#conflictModalTitle')).toHaveText('⛔ 您在同時段於其他群組已有排課');
+    await expect(page.locator('#conflictList')).toContainText(MOCK_GROUP_NAME_2);
+    await page.click('#btnConflictClose');
+    await expect(page.locator('#conflictModalBg')).toBeHidden();
+    expect(bookCalls).toBe(2);
+  });
 });

@@ -352,6 +352,263 @@ function replaceMonthScheduleRows(groupId, yearMonth, newMonthRows) {
 }
 
 // ==========================================
+// 跨群組個人總課表聚合與雙向撞課查詢核心（Task 07）
+// ==========================================
+function parseStudentIds(raw) {
+  if (Array.isArray(raw)) {
+    const seen = new Set();
+    const out = [];
+    raw.forEach(item => {
+      const clean = String(item || '').trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    });
+    return out;
+  }
+  const str = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (!str) return [];
+  const seen = new Set();
+  const out = [];
+  str.split(',').forEach(part => {
+    const clean = String(part || '').trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  });
+  return out;
+}
+
+function formatStudentIds(list) {
+  return parseStudentIds(list).join(',');
+}
+
+function matchUserRoleOnScheduleRow(row, userId, groupInfo) {
+  if (!row || !userId || !groupInfo || !groupInfo.role || groupInfo.role === 'pending') {
+    return '';
+  }
+  const trainerId = String(row[5] || '').trim();
+  if (trainerId && trainerId === userId) {
+    return 'trainer';
+  }
+  if (groupInfo.role === 'student') {
+    const studentIds = parseStudentIds(row[10]);
+    if (studentIds.length === 0 || studentIds.includes(userId)) {
+      return 'student';
+    }
+  }
+  return '';
+}
+
+function getUserCrossGroupSchedules(userId, yearMonth, options) {
+  const targetYm = yearMonth || Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+  const opts = options || {};
+  const includeOpen = opts.includeOpen === true;
+  const excludeGroupId = String(opts.excludeGroupId || '').trim();
+  const allowedDatesSet = opts.allowedDatesSet || null;
+
+  const emptyResult = {
+    yearMonth: targetYm,
+    items: [],
+    conflictSlots: [],
+    summary: {
+      totalBooked: 0,
+      asStudentCount: 0,
+      asTrainerCount: 0,
+      conflictCount: 0
+    }
+  };
+
+  if (!userId) return emptyResult;
+
+  const activeGroups = getUserActiveGroups(userId).filter(g => g && g.role && g.role !== 'pending');
+  const groupMap = {};
+  activeGroups.forEach(g => {
+    if (excludeGroupId && g.groupId === excludeGroupId) return;
+    groupMap[g.groupId] = g;
+  });
+
+  if (Object.keys(groupMap).length === 0) {
+    return emptyResult;
+  }
+
+  let data = opts.preloadedSchedulesData;
+  if (!Array.isArray(data)) {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+    if (!sheet) return emptyResult;
+    data = sheet.getDataRange().getValues();
+  }
+
+  const items = [];
+  for (let i = 1; i < data.length; i++) {
+    const r = data[i];
+    const gid = String(r[1] || '').trim();
+    const grp = groupMap[gid];
+    if (!grp) continue;
+
+    const status = String(r[4] || '').trim();
+    if (status !== 'BOOKED' && !(includeOpen && status === 'OPEN')) continue;
+
+    const dStr = formatDateCell(r[2]);
+    if (!dStr) continue;
+    if (allowedDatesSet) {
+      if (!allowedDatesSet.has(dStr)) continue;
+    } else if (dStr.slice(0, 7) !== targetYm) {
+      continue;
+    }
+
+    const myRole = matchUserRoleOnScheduleRow(r, userId, grp);
+    if (!myRole) continue;
+
+    items.push({
+      scheduleId: r[0] || '',
+      groupId: gid,
+      groupName: grp.groupName || getGroupDisplayName(gid, false),
+      date: dStr,
+      hour: Number(r[3]),
+      status: status,
+      myRole: myRole,
+      trainerId: String(r[5] || '').trim(),
+      trainerName: String(r[6] || '').trim(),
+      studentIds: parseStudentIds(r[10]),
+      hasConflict: false
+    });
+  }
+
+  items.sort((a, b) => {
+    if (a.date !== b.date) return a.date.localeCompare(b.date);
+    if (a.hour !== b.hour) return a.hour - b.hour;
+    return String(a.groupName || '').localeCompare(String(b.groupName || ''));
+  });
+
+  const bookedCountByKey = {};
+  let totalBooked = 0;
+  let asStudentCount = 0;
+  let asTrainerCount = 0;
+
+  items.forEach(it => {
+    if (it.status !== 'BOOKED') return;
+    totalBooked++;
+    if (it.myRole === 'student') asStudentCount++;
+    else if (it.myRole === 'trainer') asTrainerCount++;
+    const key = `${it.date}_${it.hour}`;
+    bookedCountByKey[key] = (bookedCountByKey[key] || 0) + 1;
+  });
+
+  const conflictSlotSet = new Set();
+  items.forEach(it => {
+    if (it.status !== 'BOOKED') return;
+    const key = `${it.date}_${it.hour}`;
+    if (bookedCountByKey[key] >= 2) {
+      it.hasConflict = true;
+      conflictSlotSet.add(key);
+    }
+  });
+
+  const conflictSlots = Array.from(conflictSlotSet).sort();
+
+  return {
+    yearMonth: targetYm,
+    items: items,
+    conflictSlots: conflictSlots,
+    summary: {
+      totalBooked: totalBooked,
+      asStudentCount: asStudentCount,
+      asTrainerCount: asTrainerCount,
+      conflictCount: conflictSlots.length
+    }
+  };
+}
+
+function getUserBusySlotsInOtherGroups(userId, excludeGroupId, yearMonth, preloadedSchedulesData) {
+  if (!userId || !yearMonth) return {};
+  const monthDates = getMonthDateList(yearMonth);
+  if (!monthDates || monthDates.length === 0) return {};
+
+  const firstSunday = getSundayStr(parseYmd(monthDates[0]));
+  const lastSunday = getSundayStr(parseYmd(monthDates[monthDates.length - 1]));
+  const relevantDatesSet = new Set();
+  let curSun = firstSunday;
+  while (curSun <= lastSunday) {
+    getWeekDateList(curSun).forEach(d => relevantDatesSet.add(d));
+    curSun = addDaysStr(curSun, 7);
+  }
+
+  const cross = getUserCrossGroupSchedules(userId, yearMonth, {
+    includeOpen: false,
+    excludeGroupId: excludeGroupId || '',
+    allowedDatesSet: relevantDatesSet,
+    preloadedSchedulesData: preloadedSchedulesData
+  });
+
+  const busyMap = {};
+  (cross.items || []).forEach(it => {
+    if (it.status !== 'BOOKED') return;
+    const key = `${it.date}_${it.hour}`;
+    if (!busyMap[key]) busyMap[key] = [];
+    busyMap[key].push({
+      groupId: it.groupId,
+      groupName: it.groupName,
+      myRole: it.myRole,
+      trainerName: it.trainerName
+    });
+  });
+  return busyMap;
+}
+
+function findCrossGroupConflicts(userId, excludeGroupId, dateStr, hour, preloadedSchedulesData) {
+  const cleanUserId = String(userId || '').trim();
+  const cleanExclude = String(excludeGroupId || '').trim();
+  const targetDate = formatDateCell(dateStr);
+  const targetHour = Number(hour);
+  if (!cleanUserId || !targetDate || isNaN(targetHour)) return [];
+
+  const activeGroups = getUserActiveGroups(cleanUserId).filter(g => (
+    g && g.groupId && g.groupId !== cleanExclude && g.role && g.role !== 'pending'
+  ));
+  if (activeGroups.length === 0) return [];
+
+  const groupMap = {};
+  activeGroups.forEach(g => {
+    groupMap[g.groupId] = g;
+  });
+
+  let data = preloadedSchedulesData;
+  if (!Array.isArray(data)) {
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+    if (!sheet) return [];
+    data = sheet.getDataRange().getValues();
+  }
+
+  const conflicts = [];
+  for (let i = 1; i < data.length; i++) {
+    const r = data[i];
+    const gid = String(r[1] || '').trim();
+    const grp = groupMap[gid];
+    if (!grp) continue;
+    if (String(r[4] || '').trim() !== 'BOOKED') continue;
+    if (formatDateCell(r[2]) !== targetDate) continue;
+    if (Number(r[3]) !== targetHour) continue;
+
+    const myRole = matchUserRoleOnScheduleRow(r, cleanUserId, grp);
+    if (!myRole) continue;
+
+    conflicts.push({
+      scheduleId: r[0] || '',
+      groupId: gid,
+      groupName: grp.groupName || getGroupDisplayName(gid, false),
+      myRole: myRole,
+      date: targetDate,
+      hour: targetHour,
+      trainerName: String(r[6] || '').trim()
+    });
+  }
+  return conflicts;
+}
+
+// ==========================================
 // 12. 環境參數、權限能力分層、群組管理、LIFF 驗票與快取工具函式
 // ==========================================
 function getLineToken() {

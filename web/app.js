@@ -30,7 +30,12 @@ const state = {
   membersSnapshot: [],
   membersLoading: false,
   membersSaving: false,
-  autoOpenedMembersTab: false
+  autoOpenedMembersTab: false,
+  myBusySlots: {},
+  personalData: null,
+  personalMonthStr: '',
+  personalFilter: 'all',
+  personalLoading: false
 };
 
 function escapeHtml(str) {
@@ -367,6 +372,8 @@ async function callGasApi(action, payload = {}, isWrite = false) {
     if (!json.ok) {
       const err = new Error(json.message || json.error || '後端處理失敗');
       err.errorCode = json.errorCode || '';
+      if (json.conflictTarget) err.conflictTarget = json.conflictTarget;
+      if (Array.isArray(json.conflicts)) err.conflicts = json.conflicts;
       throw err;
     }
 
@@ -545,8 +552,14 @@ function applyMonthData(data, initTabIfEmpty) {
   }
   const matchedGrp = (state.groups || []).find(g => g.groupId === state.groupId);
   state.groupName = data.groupName || (matchedGrp && matchedGrp.groupName) || state.groupName || '';
+  state.myBusySlots = (data && data.myBusySlots && typeof data.myBusySlots === 'object') ? data.myBusySlots : {};
   state.currentMonthStr = data.monthStr || state.currentMonthStr;
   state.draftDailyMax = (data.config && data.config.dailyMax) ? data.config.dailyMax : 2;
+
+  if (state.currentTab === 'personal') {
+    renderAll();
+    return;
+  }
 
   if (isPendingView()) {
     renderAll();
@@ -637,22 +650,49 @@ function togglePreviewRole() {
 
 function switchTab(tab) {
   state.currentTab = tab;
-  document.getElementById('tabOverview').className = tab === 'overview' ? 'tab-btn active' : 'tab-btn';
-  document.getElementById('tabCalendar').className = tab === 'calendar' ? 'tab-btn active' : 'tab-btn';
+  const tabOverview = document.getElementById('tabOverview');
+  const tabCalendar = document.getElementById('tabCalendar');
+  const tabPersonal = document.getElementById('tabPersonal');
+  if (tabOverview) tabOverview.className = tab === 'overview' ? 'tab-btn active' : 'tab-btn';
+  if (tabCalendar) tabCalendar.className = tab === 'calendar' ? 'tab-btn active' : 'tab-btn';
+  if (tabPersonal) tabPersonal.className = tab === 'personal' ? 'tab-btn active' : 'tab-btn';
+
   document.getElementById('viewOverview').style.display = tab === 'overview' ? 'flex' : 'none';
   document.getElementById('viewCalendar').style.display = tab === 'calendar' ? 'block' : 'none';
+  const viewPersonal = document.getElementById('viewPersonal');
+  if (viewPersonal) viewPersonal.style.display = tab === 'personal' ? 'flex' : 'none';
+
   renderAll();
+  if (tab === 'personal') {
+    const targetMonth = state.currentMonthStr || getTodayMonthStr();
+    if (!state.personalData || state.personalMonthStr !== targetMonth) {
+      loadPersonalSchedule(targetMonth);
+    }
+  }
+}
+
+function getTodayMonthStr() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
 }
 
 function shiftMonth(deltaMonths) {
-  if (state.inFlight || !state.currentMonthStr) return;
-  if (Object.keys(state.pendingChanges).length > 0 || Object.keys(state.pendingWeeklyOverrides).length > 0) {
+  if (state.inFlight) return;
+  const baseMonth = state.currentMonthStr || getTodayMonthStr();
+  if (state.currentTab !== 'personal' && (Object.keys(state.pendingChanges).length > 0 || Object.keys(state.pendingWeeklyOverrides).length > 0)) {
     if (!confirm('本月有尚未儲存的修改，確定切換月份嗎？')) return;
   }
   hideUndoBar();
-  const p = state.currentMonthStr.split('-').map(Number);
+  const p = baseMonth.split('-').map(Number);
   const d = new Date(p[0], p[1] - 1 + deltaMonths, 1, 12, 0, 0);
   const nextStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  if (state.currentTab === 'personal') {
+    state.currentMonthStr = nextStr;
+    const mp = nextStr.split('-');
+    document.getElementById('monthLabel').textContent = `${mp[0]} 年 ${Number(mp[1])} 月`;
+    loadPersonalSchedule(nextStr);
+    return;
+  }
   loadMonth(nextStr, false);
 }
 
@@ -771,6 +811,37 @@ function renderAll() {
   const trainerControlsEl = document.getElementById('trainerControls');
   const viewOverviewEl = document.getElementById('viewOverview');
   const viewCalendarEl = document.getElementById('viewCalendar');
+  const viewPersonalEl = document.getElementById('viewPersonal');
+  const tabOverviewBtn = document.getElementById('tabOverview');
+  const tabCalendarBtn = document.getElementById('tabCalendar');
+  const tabPersonalBtn = document.getElementById('tabPersonal');
+
+  // 跨群組個人總課表分頁（🌐 我的總課表）：隱藏單群專屬控制列，保留頁籤與月份導覽
+  if (state.currentTab === 'personal') {
+    if (pendingView) pendingView.style.display = 'none';
+    if (topbarTabs) topbarTabs.style.display = 'flex';
+    if (topbarMonthNav) topbarMonthNav.style.display = 'flex';
+    if (tabOverviewBtn) tabOverviewBtn.style.display = isPending ? 'none' : '';
+    if (tabCalendarBtn) tabCalendarBtn.style.display = isPending ? 'none' : '';
+    if (tabPersonalBtn) tabPersonalBtn.style.display = '';
+    if (noStudentBanner) noStudentBanner.style.display = 'none';
+    studentControlsEl.style.display = 'none';
+    studentBottomBarEl.style.display = 'none';
+    trainerControlsEl.style.display = 'none';
+    viewOverviewEl.style.display = 'none';
+    viewCalendarEl.style.display = 'none';
+    document.getElementById('rescheduleBanner').style.display = 'none';
+    if (viewPersonalEl) viewPersonalEl.style.display = 'flex';
+    const mp = (state.currentMonthStr || getTodayMonthStr()).split('-');
+    document.getElementById('monthLabel').textContent = `${mp[0]} 年 ${Number(mp[1])} 月`;
+    renderPersonalSchedule();
+    return;
+  }
+
+  if (tabOverviewBtn) tabOverviewBtn.style.display = '';
+  if (tabCalendarBtn) tabCalendarBtn.style.display = '';
+  if (tabPersonalBtn) tabPersonalBtn.style.display = '';
+  if (viewPersonalEl) viewPersonalEl.style.display = 'none';
 
   // pending 身分專屬降級畫面：隱藏月曆與排課控制列
   if (isPending) {
@@ -790,6 +861,7 @@ function renderAll() {
       const pendingMessage = document.getElementById('pendingMessage');
       const pendingAdminHint = document.getElementById('pendingAdminHint');
       const btnPendingManage = document.getElementById('btnPendingManageMembers');
+      const btnPendingPersonal = document.getElementById('btnPendingPersonal');
       const btnPendingSwitch = document.getElementById('btnPendingSwitchGroup');
 
       if (pendingTitle) {
@@ -804,6 +876,10 @@ function renderAll() {
       }
       if (btnPendingManage) {
         btnPendingManage.style.display = caps.canManageMembers ? 'block' : 'none';
+      }
+      const hasOtherActiveGroup = (state.groups || []).some(g => g.groupId !== state.groupId && g.role && g.role !== 'pending');
+      if (btnPendingPersonal) {
+        btnPendingPersonal.style.display = hasOtherActiveGroup ? 'block' : 'none';
       }
       if (btnPendingSwitch) {
         btnPendingSwitch.style.display = (state.groups && state.groups.length > 1) ? 'block' : 'none';
@@ -866,10 +942,14 @@ function renderMonthGrid() {
   dates.forEach(dStr => {
     let openCnt = 0;
     let bookedCnt = 0;
+    let otherBusyCnt = 0;
     for (let h = state.monthData.config.startHour; h <= state.monthData.config.endHour; h++) {
       const st = getEffectiveSlot(dStr, h).status;
       if (st === 'OPEN') openCnt++;
       else if (st === 'BOOKED') bookedCnt++;
+      if (state.myBusySlots && state.myBusySlots[`${dStr}_${h}`] && state.myBusySlots[`${dStr}_${h}`].length > 0) {
+        otherBusyCnt++;
+      }
     }
 
     const totalActive = bookedCnt + openCnt;
@@ -877,6 +957,7 @@ function renderMonthGrid() {
     if (dStr === todayStr) cls += ' today';
     if (bookedCnt > 0) cls += ' has-booked';
     else if (openCnt > 0) cls += ' has-open';
+    if (otherBusyCnt > 0) cls += ' has-other-busy';
 
     let badgeHtml = `<div class="day-badge off">—</div>`;
     if (bookedCnt > 0) {
@@ -954,7 +1035,18 @@ function renderOverviewList() {
         const isSameWeekAsResched = state.rescheduleFrom && (getSundayStr(state.rescheduleFrom.date) === weekStart);
         const effWeekFull = isSameWeekAsResched ? ((wBooked - 1) >= wMax) : (wBooked >= wMax);
 
-        if (!isStudent && !isSyncing && (effWeekFull || effDayFull)) {
+        const busyEntries = (state.myBusySlots && state.myBusySlots[slotKey]) || [];
+        const hasOtherBusy = busyEntries.length > 0;
+        const busyGroupName = hasOtherBusy ? escapeHtml(busyEntries[0].groupName || '其他群組') : '';
+
+        if (!isStudent && !isSyncing && hasOtherBusy) {
+          html += `
+            <div class="ov-slot open other-busy" data-slot-key="${slotKey}" onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)">
+              <span>${padHour(s.hour)}｜⛔ 他群有課：${busyGroupName}</span>
+              <span style="font-size:11px; font-weight:700;">撞課阻擋</span>
+            </div>
+          `;
+        } else if (!isStudent && !isSyncing && (effWeekFull || effDayFull)) {
           html += `
             <div class="ov-slot open-locked" data-slot-key="${slotKey}">
               <span>${padHour(s.hour)}｜已達${effWeekFull ? '週' : '日'}上限</span>
@@ -963,9 +1055,10 @@ function renderOverviewList() {
           `;
         } else {
           const actionText = isSyncing ? '同步中...' : (isStudent ? '編輯 ▸' : (state.rescheduleFrom ? '點此改期 ▸' : '點一下認領 ▸'));
+          const busyHint = (isStudent && hasOtherBusy) ? ` <span class="busy-tag">（⛔ 他群：${busyGroupName}）</span>` : '';
           html += `
-            <div class="ov-slot open${syncCls}" data-slot-key="${slotKey}" ${isSyncing ? '' : `onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)"`}>
-              <span>${padHour(s.hour)}｜🟢 待認領</span>
+            <div class="ov-slot open${hasOtherBusy ? ' other-busy' : ''}${syncCls}" data-slot-key="${slotKey}" ${isSyncing ? '' : `onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)"`}>
+              <span>${padHour(s.hour)}｜🟢 待認領${busyHint}</span>
               <span style="font-size:12px; font-weight:700;">${actionText}</span>
             </div>
           `;
@@ -1031,6 +1124,9 @@ function renderDayModalContent(dateStr) {
     const slotKey = `${dateStr}_${h}`;
     const isSyncing = state.syncingSlots.has(slotKey);
     const s = getEffectiveSlot(dateStr, h);
+    const busyEntries = (state.myBusySlots && state.myBusySlots[slotKey]) || [];
+    const hasOtherBusy = busyEntries.length > 0;
+    const busyName = hasOtherBusy ? escapeHtml(busyEntries[0].groupName || '他群') : '';
     let cls = 'slot-btn';
     let label = `${padHour(h)}｜${isStudent ? '禁排' : '未開放'}`;
 
@@ -1038,6 +1134,9 @@ function renderDayModalContent(dateStr) {
       const isMine = s.trainerId === state.userId;
       cls += isMine ? ' booked mine' : ' booked';
       label = `${padHour(h)}｜${escapeHtml(s.trainerTag || s.trainerName)}`;
+    } else if (hasOtherBusy && s.status !== 'OPEN') {
+      cls += ' other-busy';
+      label = `${padHour(h)}｜⛔ 他群有課：${busyName}`;
     } else if (s.status === 'OPEN') {
       if (!isStudent) {
         const isSameDayAsResched = state.rescheduleFrom && state.rescheduleFrom.date === dateStr;
@@ -1045,7 +1144,10 @@ function renderDayModalContent(dateStr) {
         const isSameWeekAsResched = state.rescheduleFrom && (getSundayStr(state.rescheduleFrom.date) === weekStart);
         const effWeekFull = isSameWeekAsResched ? ((wBooked - 1) >= wMax) : (wBooked >= wMax);
 
-        if (!isSyncing && effWeekFull) {
+        if (!isSyncing && hasOtherBusy) {
+          cls += ' other-busy';
+          label = `${padHour(h)}｜⛔ 他群有課：${busyName}`;
+        } else if (!isSyncing && effWeekFull) {
           cls += ' open-locked';
           label = `${padHour(h)}｜達週上限`;
         } else if (!isSyncing && effDayFull) {
@@ -1056,8 +1158,8 @@ function renderDayModalContent(dateStr) {
           label = `${padHour(h)}｜${state.rescheduleFrom ? '點此改期' : '🟢 認領'}`;
         }
       } else {
-        cls += ' open';
-        label = `${padHour(h)}｜✅ 可排`;
+        cls += hasOtherBusy ? ' open other-busy' : ' open';
+        label = hasOtherBusy ? `${padHour(h)}｜⛔ 他群：${busyName}` : `${padHour(h)}｜✅ 可排`;
       }
     }
 
@@ -1085,6 +1187,12 @@ function onModalSlotClick(dateStr, hour, triggerEl) {
     const baseSlot = state.monthData.slots[key] || { status: 'BLOCKED' };
     const cur = getEffectiveSlot(dateStr, hour).status;
     const next = (cur === 'OPEN') ? 'BLOCKED' : 'OPEN';
+    const busyEntries = (state.myBusySlots && state.myBusySlots[key]) || [];
+    // 學生欲開放時段若他群已有 BOOKED 課程，前端直接跳撞課阻擋 Modal 不允許開放
+    if (next === 'OPEN' && busyEntries.length > 0) {
+      openConflictModal('self', busyEntries, dateStr, hour);
+      return;
+    }
     if (next === baseSlot.status) {
       delete state.pendingChanges[key];
     } else {
@@ -1114,6 +1222,12 @@ function handleCoachSlotAction(dateStr, hour, triggerEl) {
   }
 
   if (s.status === 'OPEN') {
+    const busyEntries = (state.myBusySlots && state.myBusySlots[key]) || [];
+    if (busyEntries.length > 0) {
+      closeModalById('dayModalBg');
+      openConflictModal('trainer', busyEntries, dateStr, hour);
+      return;
+    }
     if (state.rescheduleFrom) {
       const effWeek = (getSundayStr(state.rescheduleFrom.date) === weekStart) ? (wBooked - 1) : wBooked;
       const effDay = (state.rescheduleFrom.date === dateStr) ? (dBooked - 1) : dBooked;
@@ -1245,6 +1359,10 @@ async function execBook(dateStr, hour, triggerEl) {
     // 失敗或搶課衝突：僅回滾此單一時段，不影響其他已成功或同步中的時段
     rollbackSingleSlot(targetMonth, key, prevSlotSnapshot);
     invalidateFrontendMonthCache([targetMonth, dateStr.slice(0, 7)], false);
+    if (err && err.errorCode === 'CROSS_GROUP_CONFLICT') {
+      openConflictModal(err.conflictTarget || 'trainer', err.conflicts || [], dateStr, hour);
+      return;
+    }
     const errMsg = (err && err.errorCode === 'SLOT_CONFLICT')
       ? (err.message || '此時段剛剛已被預約，已為您更新最新課表')
       : (err && err.message === 'TIMEOUT')
@@ -1332,6 +1450,10 @@ async function execCancelOrReschedule(oldDate, oldHour, newDate, newHour, trigge
     rollbackSingleSlot(targetMonth, oldKey, prevOldSlot);
     if (newKey) rollbackSingleSlot(targetMonth, newKey, prevNewSlot);
     invalidateFrontendMonthCache([targetMonth, oldDate.slice(0, 7), ...(newDate ? [newDate.slice(0, 7)] : [])], false);
+    if (err && err.errorCode === 'CROSS_GROUP_CONFLICT') {
+      openConflictModal(err.conflictTarget || 'trainer', err.conflicts || [], newDate || oldDate, newDate ? newHour : oldHour);
+      return;
+    }
     const errMsg = (err && err.errorCode === 'SLOT_CONFLICT')
       ? (err.message || '時段狀態已變更，已為您更新最新課表')
       : (err && err.message === 'TIMEOUT')
@@ -1498,6 +1620,11 @@ async function saveStudentMonth(notifyGroup) {
     }
   } catch (err) {
     if (err && err.message === 'AUTH_REDIRECT') return;
+    if (err && err.errorCode === 'CROSS_GROUP_CONFLICT') {
+      showLoading(false);
+      openConflictModal(err.conflictTarget || 'self', err.conflicts || []);
+      return;
+    }
     if (err && err.message === 'TIMEOUT') {
       state.pendingChanges = {};
       state.pendingWeeklyOverrides = {};
@@ -1750,6 +1877,10 @@ async function runImportText(dryRun) {
   } catch (err) {
     if (err && err.message === 'AUTH_REDIRECT') return;
     showLoading(false);
+    if (err && err.errorCode === 'CROSS_GROUP_CONFLICT') {
+      openConflictModal(err.conflictTarget || 'self', err.conflicts || []);
+      return;
+    }
     errBox.textContent = '❌ ' + ((err && err.message) ? err.message : String(err));
     errBox.style.display = 'block';
   } finally {
@@ -1965,4 +2096,213 @@ async function saveGroupMembers() {
       saveBtn.textContent = origText;
     }
   }
+}
+
+// ==========================================
+// Task 07：跨群組個人總課表（🌐 我的總課表）與撞課阻擋 Modal
+// ==========================================
+async function loadPersonalSchedule(monthStr) {
+  const targetMonth = monthStr || state.currentMonthStr || getTodayMonthStr();
+  const listEl = document.getElementById('personalList');
+  const sumEl = document.getElementById('personalSummary');
+
+  state.personalLoading = true;
+  state.personalMonthStr = targetMonth;
+  if (sumEl) {
+    sumEl.innerHTML = `<span class="summary-pill">⏳ 載入 ${escapeHtml(targetMonth)} 跨群組總課表中...</span>`;
+  }
+  if (listEl) {
+    listEl.innerHTML = `<div class="ov-empty">⏳ 正在彙整您跨群組的課程...</div>`;
+  }
+
+  try {
+    const res = await callGasApi('apiGetPersonalSchedule', {
+      yearMonth: targetMonth,
+      monthStr: targetMonth
+    }, false);
+    if (!res) return;
+    state.personalData = res;
+    state.personalMonthStr = res.yearMonth || targetMonth;
+    if (Array.isArray(res.groups) && res.groups.length > 0) {
+      state.groups = res.groups;
+    }
+    state.personalLoading = false;
+    renderPersonalSchedule();
+  } catch (err) {
+    if (err && err.message === 'AUTH_REDIRECT') return;
+    if (sumEl) {
+      sumEl.innerHTML = `<span class="summary-pill conflict">❌ 讀取失敗</span>`;
+    }
+    if (listEl) {
+      listEl.innerHTML = `<div class="ov-empty">❌ 無法載入跨群組總課表：${escapeHtml((err && err.message) ? err.message : String(err))}</div>`;
+    }
+  } finally {
+    state.personalLoading = false;
+  }
+}
+
+function setPersonalFilter(filter) {
+  state.personalFilter = filter || 'all';
+  const map = {
+    all: 'filterAll',
+    student: 'filterStudent',
+    trainer: 'filterTrainer',
+    conflict: 'filterConflict'
+  };
+  Object.keys(map).forEach(k => {
+    const el = document.getElementById(map[k]);
+    if (el) el.className = (state.personalFilter === k) ? 'filter-chip active' : 'filter-chip';
+  });
+  renderPersonalSchedule();
+}
+
+function renderPersonalSchedule() {
+  const sumEl = document.getElementById('personalSummary');
+  const listEl = document.getElementById('personalList');
+  if (!sumEl || !listEl) return;
+
+  if (state.personalLoading) return;
+
+  const data = state.personalData;
+  if (!data) {
+    sumEl.innerHTML = `<span class="summary-pill">🌐 本月尚無跨群組資料</span>`;
+    listEl.innerHTML = `<div class="ov-empty">尚未載入本月個人總課表。</div>`;
+    return;
+  }
+
+  const summary = data.summary || { totalBooked: 0, asStudentCount: 0, asTrainerCount: 0, conflictCount: 0 };
+  let sumHtml = `
+    <span class="summary-pill primary">共 ${summary.totalBooked || 0} 堂</span>
+    <span class="summary-pill">🎓 學生 ${summary.asStudentCount || 0}</span>
+    <span class="summary-pill">🏋️ 教練 ${summary.asTrainerCount || 0}</span>
+  `;
+  if ((summary.conflictCount || 0) > 0) {
+    sumHtml += `<span class="summary-pill conflict">⚠️ 撞課 ${summary.conflictCount} 處</span>`;
+  }
+  sumEl.innerHTML = sumHtml;
+
+  const allItems = Array.isArray(data.items) ? data.items : [];
+  const filtered = allItems.filter(it => {
+    if (state.personalFilter === 'student') return it.myRole === 'student';
+    if (state.personalFilter === 'trainer') return it.myRole === 'trainer';
+    if (state.personalFilter === 'conflict') return Boolean(it.hasConflict);
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    const emptyMsg = state.personalFilter === 'conflict'
+      ? '✅ 本月無任何跨群組撞課紀錄！'
+      : '📭 本月目前沒有符合篩選條件的跨群組已排課程。';
+    listEl.innerHTML = `<div class="ov-empty">${emptyMsg}</div>`;
+    return;
+  }
+
+  const byDate = {};
+  filtered.forEach(it => {
+    if (!byDate[it.date]) byDate[it.date] = [];
+    byDate[it.date].push(it);
+  });
+
+  const dayNames = ['日', '一', '二', '三', '四', '五', '六'];
+  const sortedDates = Object.keys(byDate).sort();
+
+  listEl.innerHTML = sortedDates.map(dStr => {
+    const p = dStr.split('-').map(Number);
+    const dow = new Date(p[0], p[1] - 1, p[2], 12, 0, 0).getDay();
+    const dayItemsHtml = byDate[dStr].map(it => {
+      const roleCls = it.myRole === 'student' ? 'student' : 'trainer';
+      const roleText = it.myRole === 'student' ? '🎓 學生' : '🏋️ 教練';
+      const coachLine = it.trainerName ? `教練：${escapeHtml(it.trainerName)}` : '教練：已排定';
+      const conflictTag = it.hasConflict ? `<span class="personal-conflict-tag">⚠️ 撞課</span>` : '';
+      return `
+        <div class="personal-item ${it.hasConflict ? 'has-conflict' : ''}" data-schedule-id="${escapeHtml(it.scheduleId || '')}" data-group-id="${escapeHtml(it.groupId || '')}">
+          <div class="personal-item-head">
+            <span class="personal-time">${padHour(it.hour)}</span>
+            <span class="personal-group-name">📍 ${escapeHtml(it.groupName || '訓練群組')}</span>
+            ${conflictTag}
+          </div>
+          <div class="personal-item-meta">
+            <div>
+              <span class="personal-role-tag ${roleCls}">${roleText}</span>
+              <span style="margin-left:6px;">${coachLine}</span>
+            </div>
+            <button class="btn-jump-group" onclick="jumpToGroupMonth('${escapeHtml(it.groupId)}', '${escapeHtml(state.personalMonthStr || state.currentMonthStr)}')">➡️ 切換至該群組</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    return `
+      <div class="personal-day-card">
+        <div class="ov-date">
+          <span>📆 ${p[1]}/${p[2]}（${dayNames[dow]}）</span>
+          <span style="font-size:11px; color:#64748B;">${byDate[dStr].length} 堂</span>
+        </div>
+        ${dayItemsHtml}
+      </div>
+    `;
+  }).join('');
+}
+
+async function jumpToGroupMonth(targetGroupId, targetMonthStr) {
+  if (!targetGroupId || state.inFlight) return;
+  state.inFlight = true;
+  try {
+    state.groupId = targetGroupId;
+    try {
+      localStorage.setItem(LAST_GROUP_STORAGE_KEY, targetGroupId);
+    } catch (e) {}
+    if (state.prefetchTimer) {
+      clearTimeout(state.prefetchTimer);
+      state.prefetchTimer = null;
+    }
+    state.monthCache = {};
+    state.syncingSlots.clear();
+    state.previewAsTrainer = false;
+    state.currentTab = 'calendar';
+    hideUndoBar();
+    await loadMonth(targetMonthStr || state.currentMonthStr || '', false, { skipCache: true });
+  } finally {
+    state.inFlight = false;
+  }
+}
+
+function openConflictModal(conflictTarget, conflicts, fallbackDate, fallbackHour) {
+  const titleEl = document.getElementById('conflictModalTitle');
+  const listEl = document.getElementById('conflictList');
+  const modalBg = document.getElementById('conflictModalBg');
+  if (!modalBg || !titleEl || !listEl) return;
+
+  if (conflictTarget === 'student') {
+    titleEl.textContent = '⛔ 該時段學生於其他群組已有排課';
+  } else {
+    titleEl.textContent = '⛔ 您在同時段於其他群組已有排課';
+  }
+
+  const items = Array.isArray(conflicts) ? conflicts : [];
+  if (items.length === 0) {
+    const timeDesc = (fallbackDate && fallbackHour !== undefined && fallbackHour !== null)
+      ? `${fallbackDate.slice(5).replace('-', '/')} ${padHour(fallbackHour)}`
+      : '此時段';
+    listEl.innerHTML = `<div class="conflict-item">${escapeHtml(timeDesc)} — 📍 其他群組已有排課</div>`;
+  } else {
+    listEl.innerHTML = items.map(c => {
+      const dStr = c.date || fallbackDate || '';
+      const hr = (c.hour !== undefined && c.hour !== null) ? c.hour : fallbackHour;
+      const datePart = dStr ? dStr.slice(5).replace('-', '/') : '';
+      const timePart = (hr !== undefined && hr !== null) ? padHour(hr) : '';
+      const rolePart = c.myRole === 'trainer' ? '🏋️ 教練' : '🎓 學生';
+      const gName = c.groupName || '其他群組';
+      return `<div class="conflict-item">${escapeHtml(datePart)} ${escapeHtml(timePart)} — 📍 ${escapeHtml(gName)}（${rolePart}）</div>`;
+    }).join('');
+  }
+
+  modalBg.style.display = 'flex';
+}
+
+function openPersonalFromConflictModal() {
+  closeModalById('conflictModalBg');
+  closeModalById('dayModalBg');
+  closeModalById('importModalBg');
+  switchTab('personal');
 }
