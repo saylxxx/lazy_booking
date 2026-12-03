@@ -43,3 +43,15 @@
   ```bash
   clasp deploy -i "AKfycbw4y5_ZUWTYtghyreFhTnZAhU5NJgBNxJ1LQSyksSI7Fnvm4ybRVe6wR3y-4ibe1XXN8w" -d "<commit message>"
   ```
+
+---
+
+## 開發與文件演進 SOP
+1. **事實來源優先序**：`現行程式碼` > `docs/ARCHITECTURE.md` > `docs/task-*.md`。
+   - `docs/task-*.md` 僅為歷史需求紀錄，實作時一律以現行程式碼為準，勿依舊 task 推測現況。
+2. **任務執行流程**：
+   - **讀圖定位**：先讀 `docs/ARCHITECTURE.md` 鎖定影響範圍，再精準讀取相關程式碼，避免全專案盲掃。
+   - **實作與驗證**：完成修改後，必須執行對應的 GAS 測試與 Playwright E2E 測試並確認全數通過。
+   - **同步地圖（強制收尾）**：僅當本次改動涉及「新增/修改 API Action、試算表欄位、快取鍵、環境變數、或核心檔案職責」時，才同步更新 `docs/ARCHITECTURE.md`。
+3. **地圖撰寫紀律**：
+   - `docs/ARCHITECTURE.md` 嚴格保持精簡（200 行以內），只記介面、資料流與鍵名，不寫實作細節與變更日誌。
