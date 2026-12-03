@@ -1,3 +1,126 @@
+// ==========================================
+// 請求層級記憶體快取與 ?perf=1 輕量效能埋點（Task 08）
+// ==========================================
+var _GAS_INSTANCE_WARM = false;
+var _REQ_CACHE = null;
+var _REQ_META = null;
+var _PERF_CTX = null;
+
+function createEmptyRequestCache_() {
+  return {
+    usersByGroup: {},
+    userByKey: {},
+    userGroupsByUid: {},
+    resolvedGroupByKey: {},
+    groupRecordById: {},
+    groupNameById: {},
+    schedConfigByGroup: {},
+    weeklyOverridesByGroup: {}
+  };
+}
+
+function resetRequestCache(enablePerf, isColdStart, startedAt) {
+  _REQ_CACHE = createEmptyRequestCache_();
+  const startMs = (typeof startedAt === 'number' && isFinite(startedAt)) ? startedAt : Date.now();
+  _REQ_META = {
+    startedAt: startMs,
+    coldStart: Boolean(isColdStart)
+  };
+  if (enablePerf === true) {
+    _PERF_CTX = {
+      startedAt: startMs,
+      coldStart: Boolean(isColdStart),
+      authMs: 0,
+      sheetReads: [],
+      cacheHits: {}
+    };
+  } else {
+    _PERF_CTX = null;
+  }
+}
+
+function enableRequestPerf() {
+  if (!_REQ_CACHE) {
+    _REQ_CACHE = createEmptyRequestCache_();
+  }
+  const meta = _REQ_META || { startedAt: Date.now(), coldStart: false };
+  if (!_PERF_CTX) {
+    _PERF_CTX = {
+      startedAt: meta.startedAt,
+      coldStart: Boolean(meta.coldStart),
+      authMs: 0,
+      sheetReads: [],
+      cacheHits: {}
+    };
+  }
+}
+
+function isRequestCacheActive() {
+  return _REQ_CACHE !== null;
+}
+
+function isRequestPerfEnabled() {
+  return _PERF_CTX !== null;
+}
+
+function clearRequestCache() {
+  _REQ_CACHE = null;
+  _REQ_META = null;
+  _PERF_CTX = null;
+}
+
+function recordPerfSheetRead(sheetName, rows, ms) {
+  if (!_PERF_CTX) return;
+  _PERF_CTX.sheetReads.push({
+    sheet: String(sheetName || ''),
+    rows: Number(rows) || 0,
+    ms: Math.max(0, Math.round(Number(ms) || 0))
+  });
+}
+
+function recordPerfCache(category, status) {
+  if (!_PERF_CTX || !category) return;
+  const key = String(category);
+  const val = status === 'HIT' ? 'HIT' : 'MISS';
+  // 同一請求內若已發生 MISS，保持 MISS 以誠實反映快取未命中
+  if (_PERF_CTX.cacheHits[key] === 'MISS') return;
+  _PERF_CTX.cacheHits[key] = val;
+}
+
+function setPerfAuthMs(ms) {
+  if (!_PERF_CTX) return;
+  _PERF_CTX.authMs = Math.max(0, Math.round(Number(ms) || 0));
+}
+
+function buildPerfReport() {
+  if (!_PERF_CTX) return null;
+  return {
+    coldStart: Boolean(_PERF_CTX.coldStart),
+    serverTotalMs: Math.max(0, Math.round(Date.now() - _PERF_CTX.startedAt)),
+    authMs: _PERF_CTX.authMs,
+    sheetReads: _PERF_CTX.sheetReads.slice(),
+    cacheHits: Object.assign({}, _PERF_CTX.cacheHits)
+  };
+}
+
+function readSheetValuesTracked(sheetName) {
+  const t0 = Date.now();
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);
+  if (!sheet) return null;
+  const values = sheet.getDataRange().getValues();
+  recordPerfSheetRead(sheetName, values.length, Date.now() - t0);
+  return values;
+}
+
+function readSheetWithHandleTracked(sheetName) {
+  const t0 = Date.now();
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);
+  if (!sheet) return { sheet: null, data: null };
+  const data = sheet.getDataRange().getValues();
+  recordPerfSheetRead(sheetName, data.length, Date.now() - t0);
+  return { sheet: sheet, data: data };
+}
+
 function parseSheetBool(val) {
   return val === true || String(val || '').trim().toUpperCase() === 'TRUE';
 }
@@ -64,14 +187,27 @@ function getMonthCacheKey(groupId, yearMonth) {
   return `cal_month_${groupId}_${yearMonth}`;
 }
 
+function getBusyCacheKey(userId, yearMonth) {
+  return `busy_${userId}_${yearMonth}`;
+}
+
 function getCachedMonthPayload(groupId, yearMonth) {
   if (!groupId || !yearMonth) return null;
   try {
     const raw = CacheService.getScriptCache().get(getMonthCacheKey(groupId, yearMonth));
-    if (!raw) return null;
+    if (!raw) {
+      recordPerfCache('cal_month', 'MISS');
+      return null;
+    }
     const parsed = JSON.parse(raw);
-    return (parsed && typeof parsed === 'object') ? parsed : null;
+    if (parsed && typeof parsed === 'object') {
+      recordPerfCache('cal_month', 'HIT');
+      return parsed;
+    }
+    recordPerfCache('cal_month', 'MISS');
+    return null;
   } catch (e) {
+    recordPerfCache('cal_month', 'MISS');
     return null;
   }
 }
@@ -79,7 +215,7 @@ function getCachedMonthPayload(groupId, yearMonth) {
 function setCachedMonthPayload(groupId, yearMonth, data) {
   if (!groupId || !yearMonth || !data || typeof data !== 'object') return false;
   try {
-    // 嚴禁快取污染：只快取該群組共享資料，絕不寫入 currentUser、user、isAdmin、isGroupAdmin、capabilities 或個人 undoToken
+    // 嚴禁快取污染：只快取該群組共享資料，絕不寫入 currentUser、user、isAdmin、isGroupAdmin、capabilities、myBusySlots、_perf 或個人 undoToken
     const sanitized = {
       hasStudent: !!data.hasStudent,
       trainers: Array.isArray(data.trainers) ? data.trainers : [],
@@ -95,10 +231,35 @@ function setCachedMonthPayload(groupId, yearMonth, data) {
     if (byteSize >= 98000) {
       return false;
     }
-    CacheService.getScriptCache().put(getMonthCacheKey(groupId, yearMonth), serialized, 60);
+    CacheService.getScriptCache().put(getMonthCacheKey(groupId, yearMonth), serialized, 300);
     return true;
   } catch (e) {
     return false;
+  }
+}
+
+function invalidateUserBusyCache(userId, months) {
+  if (!userId) return;
+  const cache = CacheService.getScriptCache();
+  const targetMonths = new Set();
+  if (Array.isArray(months) && months.length > 0) {
+    months.forEach(m => {
+      if (m && String(m).length >= 7) targetMonths.add(String(m).slice(0, 7));
+    });
+  } else {
+    const todayYm = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+    targetMonths.add(shiftYearMonth(todayYm, -1));
+    targetMonths.add(todayYm);
+    targetMonths.add(shiftYearMonth(todayYm, 1));
+  }
+  const keys = Array.from(targetMonths).map(ym => getBusyCacheKey(userId, ym));
+  if (keys.length === 0) return;
+  try {
+    cache.removeAll(keys);
+  } catch (e) {
+    keys.forEach(k => {
+      try { cache.remove(k); } catch (err) {}
+    });
   }
 }
 
@@ -152,7 +313,30 @@ function invalidateMonthCache(groupId, yearMonth, options) {
     });
   }
 
-  const keys = Array.from(targetMonths).map(ym => getMonthCacheKey(groupId, ym));
+  const monthList = Array.from(targetMonths);
+  const keySet = new Set();
+  monthList.forEach(ym => keySet.add(getMonthCacheKey(groupId, ym)));
+
+  // 同步失效該群組所有 active 成員（及額外指定成員）對應月份的跨群忙碌快取 busy_{uid}_{ym}
+  const memberIdSet = new Set();
+  if (opts.skipUsersLookup !== true) {
+    try {
+      const activeUsers = getActiveGroupUsers(groupId);
+      activeUsers.forEach(u => {
+        if (u && u.userId) memberIdSet.add(u.userId);
+      });
+    } catch (e) {}
+  }
+  if (Array.isArray(opts.extraUserIds)) {
+    opts.extraUserIds.forEach(uid => {
+      if (uid) memberIdSet.add(String(uid).trim());
+    });
+  }
+  memberIdSet.forEach(uid => {
+    monthList.forEach(ym => keySet.add(getBusyCacheKey(uid, ym)));
+  });
+
+  const keys = Array.from(keySet);
   if (keys.length === 0) return;
   try {
     cache.removeAll(keys);
@@ -436,9 +620,8 @@ function getUserCrossGroupSchedules(userId, yearMonth, options) {
 
   let data = opts.preloadedSchedulesData;
   if (!Array.isArray(data)) {
-    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
-    if (!sheet) return emptyResult;
-    data = sheet.getDataRange().getValues();
+    data = readSheetValuesTracked(SHEETS.SCHEDULES);
+    if (!data) return emptyResult;
   }
 
   const items = [];
@@ -522,8 +705,47 @@ function getUserCrossGroupSchedules(userId, yearMonth, options) {
   };
 }
 
+function filterBusyMapExcludingGroup_(allBusyMap, excludeGroupId) {
+  const cleanExclude = String(excludeGroupId || '').trim();
+  const out = {};
+  if (!allBusyMap || typeof allBusyMap !== 'object') return out;
+  Object.keys(allBusyMap).forEach(key => {
+    const entries = Array.isArray(allBusyMap[key]) ? allBusyMap[key] : [];
+    const filtered = cleanExclude
+      ? entries.filter(e => e && String(e.groupId || '').trim() !== cleanExclude)
+      : entries.slice();
+    if (filtered.length > 0) {
+      out[key] = filtered;
+    }
+  });
+  return out;
+}
+
 function getUserBusySlotsInOtherGroups(userId, excludeGroupId, yearMonth, preloadedSchedulesData) {
   if (!userId || !yearMonth) return {};
+  const cleanExclude = String(excludeGroupId || '').trim();
+
+  // 單一群組使用者無他群可撞，直接回傳空物件避免無謂查快取或掃描 Schedules
+  const activeGroups = getUserActiveGroups(userId).filter(g => (
+    g && g.groupId && g.groupId !== cleanExclude && g.role && g.role !== 'pending'
+  ));
+  if (activeGroups.length === 0) return {};
+
+  const cache = CacheService.getScriptCache();
+  const busyKey = getBusyCacheKey(userId, yearMonth);
+  try {
+    const cachedRaw = cache.get(busyKey);
+    if (cachedRaw) {
+      const parsed = JSON.parse(cachedRaw);
+      if (parsed && typeof parsed === 'object') {
+        recordPerfCache('busy', 'HIT');
+        return filterBusyMapExcludingGroup_(parsed, cleanExclude);
+      }
+    }
+  } catch (e) {}
+
+  recordPerfCache('busy', 'MISS');
+
   const monthDates = getMonthDateList(yearMonth);
   if (!monthDates || monthDates.length === 0) return {};
 
@@ -536,26 +758,35 @@ function getUserBusySlotsInOtherGroups(userId, excludeGroupId, yearMonth, preloa
     curSun = addDaysStr(curSun, 7);
   }
 
-  const cross = getUserCrossGroupSchedules(userId, yearMonth, {
+  // 快取該使用者該月所有群組的 BOOKED 摘要，供同一使用者於不同群組切換時共用，再依 excludeGroupId 過濾
+  const crossAll = getUserCrossGroupSchedules(userId, yearMonth, {
     includeOpen: false,
-    excludeGroupId: excludeGroupId || '',
+    excludeGroupId: '',
     allowedDatesSet: relevantDatesSet,
     preloadedSchedulesData: preloadedSchedulesData
   });
 
-  const busyMap = {};
-  (cross.items || []).forEach(it => {
+  const allBusyMap = {};
+  (crossAll.items || []).forEach(it => {
     if (it.status !== 'BOOKED') return;
     const key = `${it.date}_${it.hour}`;
-    if (!busyMap[key]) busyMap[key] = [];
-    busyMap[key].push({
+    if (!allBusyMap[key]) allBusyMap[key] = [];
+    allBusyMap[key].push({
       groupId: it.groupId,
       groupName: it.groupName,
       myRole: it.myRole,
       trainerName: it.trainerName
     });
   });
-  return busyMap;
+
+  try {
+    const serialized = JSON.stringify(allBusyMap);
+    if (Utilities.newBlob(serialized).getBytes().length < 95000) {
+      cache.put(busyKey, serialized, 300);
+    }
+  } catch (e) {}
+
+  return filterBusyMapExcludingGroup_(allBusyMap, cleanExclude);
 }
 
 function findCrossGroupConflicts(userId, excludeGroupId, dateStr, hour, preloadedSchedulesData, preloadedActiveGroups) {
@@ -565,9 +796,10 @@ function findCrossGroupConflicts(userId, excludeGroupId, dateStr, hour, preloade
   const targetHour = Number(hour);
   if (!cleanUserId || !targetDate || isNaN(targetHour)) return [];
 
+  // 防線 3（寫必穿透）：寫入型撞課檢核嚴禁依賴快取，強制直讀最新 Users 與 Schedules
   const sourceGroups = Array.isArray(preloadedActiveGroups)
     ? preloadedActiveGroups
-    : getUserActiveGroups(cleanUserId);
+    : getUserActiveGroups(cleanUserId, { bypassCache: true });
   const activeGroups = sourceGroups.filter(g => (
     g && g.groupId && g.groupId !== cleanExclude && g.role && g.role !== 'pending'
   ));
@@ -580,9 +812,8 @@ function findCrossGroupConflicts(userId, excludeGroupId, dateStr, hour, preloade
 
   let data = preloadedSchedulesData;
   if (!Array.isArray(data)) {
-    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
-    if (!sheet) return [];
-    data = sheet.getDataRange().getValues();
+    data = readSheetValuesTracked(SHEETS.SCHEDULES);
+    if (!data) return [];
   }
 
   const conflicts = [];
@@ -693,6 +924,13 @@ function computeSha256Hex(rawText) {
   return bytes.map(b => ((b < 0 ? b + 256 : b).toString(16).padStart(2, '0'))).join('');
 }
 
+function computeTokenCacheTtl(expSec, nowSec) {
+  const expNum = Number(expSec);
+  if (!isFinite(expNum) || expNum <= 0) return 0;
+  const curSec = (nowSec !== undefined && nowSec !== null) ? Number(nowSec) : Math.floor(Date.now() / 1000);
+  return Math.min(300, Math.max(0, Math.floor(expNum - curSec - 5)));
+}
+
 function verifyLiffIdToken(idToken) {
   if (!idToken || typeof idToken !== 'string') {
     throw new Error('AUTH_INVALID_TOKEN');
@@ -705,9 +943,14 @@ function verifyLiffIdToken(idToken) {
   if (cached) {
     try {
       const parsed = JSON.parse(cached);
-      if (parsed && parsed.userId) return parsed;
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (parsed && parsed.userId && (!parsed.exp || Number(parsed.exp) > nowSec + 5)) {
+        recordPerfCache('liff_tok', 'HIT');
+        return parsed;
+      }
     } catch (e) {}
   }
+  recordPerfCache('liff_tok', 'MISS');
 
   const clientId = getLineLoginChannelId();
   const res = UrlFetchApp.fetch('https://api.line.me/oauth2/v2.1/verify', {
@@ -734,12 +977,17 @@ function verifyLiffIdToken(idToken) {
     throw new Error('AUTH_INVALID_TOKEN');
   }
 
+  const expNum = Number(data.exp) || 0;
   const verified = {
     userId: String(data.sub),
     name: data.name || '',
-    picture: data.picture || ''
+    picture: data.picture || '',
+    exp: expNum
   };
-  cache.put(cacheKey, JSON.stringify(verified), 300);
+  const ttl = computeTokenCacheTtl(expNum);
+  if (ttl > 0) {
+    cache.put(cacheKey, JSON.stringify(verified), ttl);
+  }
   return verified;
 }
 
@@ -778,23 +1026,35 @@ function invalidateGroupRecordCache(groupId) {
   const cache = CacheService.getScriptCache();
   cache.remove(`grp_rec_${groupId}`);
   cache.remove(`grp_name_${groupId}`);
+  if (_REQ_CACHE) {
+    delete _REQ_CACHE.groupRecordById[groupId];
+    delete _REQ_CACHE.groupNameById[groupId];
+  }
 }
 
 function getGroupRecord(groupId) {
   if (!groupId) return null;
+  if (_REQ_CACHE && Object.prototype.hasOwnProperty.call(_REQ_CACHE.groupRecordById, groupId)) {
+    return _REQ_CACHE.groupRecordById[groupId];
+  }
+
   const cache = CacheService.getScriptCache();
   const cacheKey = `grp_rec_${groupId}`;
   const cached = cache.get(cacheKey);
   if (cached) {
     try {
       const parsed = JSON.parse(cached);
-      if (parsed && parsed.groupId) return parsed;
+      if (parsed && parsed.groupId) {
+        recordPerfCache('grp_rec', 'HIT');
+        if (_REQ_CACHE) _REQ_CACHE.groupRecordById[groupId] = parsed;
+        return parsed;
+      }
     } catch (e) {}
   }
+  recordPerfCache('grp_rec', 'MISS');
 
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.GROUPS);
-  if (!sheet) return null;
-  const data = sheet.getDataRange().getValues();
+  const data = readSheetValuesTracked(SHEETS.GROUPS);
+  if (!data) return null;
   for (let i = 1; i < data.length; i++) {
     if (String(data[i][0] || '').trim() === groupId) {
       const rec = {
@@ -807,26 +1067,38 @@ function getGroupRecord(groupId) {
         updatedAt: data[i][5] || ''
       };
       cache.put(cacheKey, JSON.stringify(rec), 3600);
+      if (_REQ_CACHE) _REQ_CACHE.groupRecordById[groupId] = rec;
       return rec;
     }
   }
+  if (_REQ_CACHE) _REQ_CACHE.groupRecordById[groupId] = null;
   return null;
 }
 
 function getGroupDisplayName(groupId, forceRefresh) {
   if (!groupId) return '訓練群組';
   const fallback = `訓練群組 (${String(groupId).slice(-4)})`;
+  if (!forceRefresh && _REQ_CACHE && Object.prototype.hasOwnProperty.call(_REQ_CACHE.groupNameById, groupId)) {
+    return _REQ_CACHE.groupNameById[groupId];
+  }
+
   const cache = CacheService.getScriptCache();
   const nameKey = `grp_name_${groupId}`;
 
   if (!forceRefresh) {
     const cachedName = cache.get(nameKey);
-    if (cachedName) return cachedName;
+    if (cachedName) {
+      recordPerfCache('grp_name', 'HIT');
+      if (_REQ_CACHE) _REQ_CACHE.groupNameById[groupId] = cachedName;
+      return cachedName;
+    }
+    recordPerfCache('grp_name', 'MISS');
   }
 
   const rec = getGroupRecord(groupId);
   if (!forceRefresh && rec && rec.groupName) {
     cache.put(nameKey, rec.groupName, 21600);
+    if (_REQ_CACHE) _REQ_CACHE.groupNameById[groupId] = rec.groupName;
     return rec.groupName;
   }
 
@@ -852,16 +1124,19 @@ function getGroupDisplayName(groupId, forceRefresh) {
     }
     invalidateGroupRecordCache(groupId);
     cache.put(nameKey, summary.groupName, 21600);
+    if (_REQ_CACHE) _REQ_CACHE.groupNameById[groupId] = summary.groupName;
     return summary.groupName;
   }
 
   if (rec && rec.groupName) {
     cache.put(nameKey, rec.groupName, 21600);
+    if (_REQ_CACHE) _REQ_CACHE.groupNameById[groupId] = rec.groupName;
     return rec.groupName;
   }
 
   // 負快取（TTL 600 秒）：避免 LINE API 失敗或沙盒假群組反覆重讀 Groups 表與重打外部 API
   cache.put(nameKey, fallback, 600);
+  if (_REQ_CACHE) _REQ_CACHE.groupNameById[groupId] = fallback;
   return fallback;
 }
 
@@ -972,11 +1247,13 @@ function syncGroupName(groupId) {
       }
     }
     invalidateGroupRecordCache(groupId);
+    invalidateGroupMembersActiveGroupsCache(groupId);
     CacheService.getScriptCache().put(`grp_name_${groupId}`, summary.groupName, 21600);
     return { ok: true, groupName: summary.groupName, synced: true };
   }
 
   invalidateGroupRecordCache(groupId);
+  invalidateGroupMembersActiveGroupsCache(groupId);
   return { ok: true, groupName: getGroupDisplayName(groupId, false), synced: false };
 }
 
@@ -1053,12 +1330,84 @@ function isGroupRegistered(groupId) {
   }
 }
 
-function getUserActiveGroups(userId) {
-  if (!userId) return [];
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
-  if (!sheet) return [];
+function getUserActiveGroupsCacheKey(userId) {
+  return `ugrps_${userId}`;
+}
 
-  const data = sheet.getDataRange().getValues();
+function invalidateUserActiveGroupsCache(userId) {
+  if (!userId) return;
+  CacheService.getScriptCache().remove(getUserActiveGroupsCacheKey(userId));
+  if (_REQ_CACHE) {
+    delete _REQ_CACHE.userGroupsByUid[userId];
+    Object.keys(_REQ_CACHE.resolvedGroupByKey).forEach(k => {
+      if (k.startsWith(userId + ':')) delete _REQ_CACHE.resolvedGroupByKey[k];
+    });
+  }
+}
+
+function invalidateGroupMembersActiveGroupsCache(groupId, extraUserIds) {
+  const uidSet = new Set();
+  if (groupId) {
+    try {
+      const cachedUsersRaw = CacheService.getScriptCache().get(`users_${groupId}`);
+      if (cachedUsersRaw) {
+        const parsed = JSON.parse(cachedUsersRaw);
+        if (Array.isArray(parsed)) {
+          parsed.forEach(u => { if (u && u.userId) uidSet.add(u.userId); });
+        }
+      }
+    } catch (e) {}
+    if (_REQ_CACHE && Array.isArray(_REQ_CACHE.usersByGroup[groupId])) {
+      _REQ_CACHE.usersByGroup[groupId].forEach(u => { if (u && u.userId) uidSet.add(u.userId); });
+    }
+  }
+  if (Array.isArray(extraUserIds)) {
+    extraUserIds.forEach(uid => { if (uid) uidSet.add(String(uid).trim()); });
+  }
+  if (uidSet.size === 0) return;
+  const cache = CacheService.getScriptCache();
+  const keys = Array.from(uidSet).map(uid => getUserActiveGroupsCacheKey(uid));
+  try {
+    cache.removeAll(keys);
+  } catch (e) {
+    keys.forEach(k => { try { cache.remove(k); } catch (err) {} });
+  }
+  if (_REQ_CACHE) {
+    uidSet.forEach(uid => {
+      delete _REQ_CACHE.userGroupsByUid[uid];
+      Object.keys(_REQ_CACHE.resolvedGroupByKey).forEach(k => {
+        if (k.startsWith(uid + ':')) delete _REQ_CACHE.resolvedGroupByKey[k];
+      });
+    });
+  }
+}
+
+function getUserActiveGroups(userId, options) {
+  if (!userId) return [];
+  const bypassCache = Boolean(options && options.bypassCache);
+
+  if (!bypassCache) {
+    if (_REQ_CACHE && Object.prototype.hasOwnProperty.call(_REQ_CACHE.userGroupsByUid, userId)) {
+      return _REQ_CACHE.userGroupsByUid[userId].slice();
+    }
+    const cache = CacheService.getScriptCache();
+    const cachedRaw = cache.get(getUserActiveGroupsCacheKey(userId));
+    if (cachedRaw) {
+      try {
+        const parsed = JSON.parse(cachedRaw);
+        if (Array.isArray(parsed)) {
+          recordPerfCache('ugrps', 'HIT');
+          if (_REQ_CACHE) _REQ_CACHE.userGroupsByUid[userId] = parsed;
+          return parsed.slice();
+        }
+      } catch (e) {}
+    }
+    recordPerfCache('ugrps', 'MISS');
+  }
+
+  const data = readSheetValuesTracked(SHEETS.USERS);
+  if (!data) return [];
+
   const seen = new Set();
   const list = [];
 
@@ -1080,40 +1429,67 @@ function getUserActiveGroups(userId) {
       displayName: data[i][2] || ''
     });
   }
-  return list;
+
+  if (!bypassCache) {
+    if (list.length > 0) {
+      try {
+        CacheService.getScriptCache().put(getUserActiveGroupsCacheKey(userId), JSON.stringify(list), 300);
+      } catch (e) {}
+    }
+    if (_REQ_CACHE) _REQ_CACHE.userGroupsByUid[userId] = list;
+  }
+  return list.slice();
 }
 
 function setUserPreferredGroup(userId, groupId) {
   if (!userId || !groupId) return;
   CacheService.getScriptCache().put('active_grp_' + userId, String(groupId), 21600);
+  if (_REQ_CACHE) {
+    Object.keys(_REQ_CACHE.resolvedGroupByKey).forEach(k => {
+      if (k.startsWith(userId + ':')) delete _REQ_CACHE.resolvedGroupByKey[k];
+    });
+  }
 }
 
 function clearUserPreferredGroup(userId) {
   if (!userId) return;
   CacheService.getScriptCache().remove('active_grp_' + userId);
+  if (_REQ_CACHE) {
+    Object.keys(_REQ_CACHE.resolvedGroupByKey).forEach(k => {
+      if (k.startsWith(userId + ':')) delete _REQ_CACHE.resolvedGroupByKey[k];
+    });
+  }
 }
 
 function resolveActiveGroupForUser(userId, requestedGroupId) {
+  const reqGid = String(requestedGroupId || '').trim();
+  const reqCacheKey = `${userId}:${reqGid}`;
+  if (_REQ_CACHE && Object.prototype.hasOwnProperty.call(_REQ_CACHE.resolvedGroupByKey, reqCacheKey)) {
+    return _REQ_CACHE.resolvedGroupByKey[reqCacheKey];
+  }
+
   const groups = getUserActiveGroups(userId);
+  let result;
   if (groups.length === 0) {
-    return { status: 'NO_GROUP', groups: [] };
+    result = { status: 'NO_GROUP', groups: [] };
+  } else if (reqGid && groups.some(g => g.groupId === reqGid)) {
+    setUserPreferredGroup(userId, reqGid);
+    result = { status: 'OK', groupId: reqGid, groups: groups };
+  } else if (groups.length === 1) {
+    result = { status: 'OK', groupId: groups[0].groupId, groups: groups };
+  } else {
+    const cachedGid = CacheService.getScriptCache().get('active_grp_' + userId);
+    if (cachedGid && groups.some(g => g.groupId === cachedGid)) {
+      result = { status: 'OK', groupId: cachedGid, groups: groups };
+    } else {
+      result = { status: 'NEED_SELECT', groups: groups };
+    }
   }
 
-  if (requestedGroupId && groups.some(g => g.groupId === requestedGroupId)) {
-    setUserPreferredGroup(userId, requestedGroupId);
-    return { status: 'OK', groupId: requestedGroupId, groups: groups };
+  if (_REQ_CACHE) {
+    _REQ_CACHE.resolvedGroupByKey[reqCacheKey] = result;
   }
-
-  if (groups.length === 1) {
-    return { status: 'OK', groupId: groups[0].groupId, groups: groups };
-  }
-
-  const cachedGid = CacheService.getScriptCache().get('active_grp_' + userId);
-  if (cachedGid && groups.some(g => g.groupId === cachedGid)) {
-    return { status: 'OK', groupId: cachedGid, groups: groups };
-  }
-
-  return { status: 'NEED_SELECT', groups: groups };
+  return result;
 }
 
 function getWebAppExecUrl() {
@@ -1157,22 +1533,71 @@ function buildPersonalCalendarUrl(groupId, userId, view) {
 
 function invalidateUserCache(groupId, userId) {
   const cache = CacheService.getScriptCache();
+  if (groupId && !userId) {
+    invalidateGroupMembersActiveGroupsCache(groupId);
+  }
   if (groupId) cache.remove(`users_${groupId}`);
   if (groupId && userId) cache.remove(`user_${groupId}_${userId}`);
+  if (userId) invalidateUserActiveGroupsCache(userId);
+  if (_REQ_CACHE) {
+    if (groupId) {
+      delete _REQ_CACHE.usersByGroup[groupId];
+      Object.keys(_REQ_CACHE.userByKey).forEach(k => {
+        if (k.startsWith(groupId + ':')) delete _REQ_CACHE.userByKey[k];
+      });
+    }
+    if (groupId && userId) {
+      delete _REQ_CACHE.userByKey[`${groupId}:${userId}`];
+    }
+  }
+}
+
+function getWeeklyOverridesCacheKey(groupId) {
+  return `wov_${groupId}`;
+}
+
+function invalidateWeeklyOverridesCache(groupId) {
+  if (!groupId) return;
+  CacheService.getScriptCache().remove(getWeeklyOverridesCacheKey(groupId));
+  if (_REQ_CACHE) {
+    delete _REQ_CACHE.weeklyOverridesByGroup[groupId];
+  }
 }
 
 function invalidateConfigCache(groupId) {
+  if (!groupId) return;
   CacheService.getScriptCache().remove(`cfg_${groupId}`);
+  invalidateWeeklyOverridesCache(groupId);
+  if (_REQ_CACHE) {
+    delete _REQ_CACHE.schedConfigByGroup[groupId];
+  }
 }
 
-function getActiveGroupUsers(groupId) {
-  const cache = CacheService.getScriptCache();
-  const cached = cache.get(`users_${groupId}`);
-  if (cached) return JSON.parse(cached);
+function getActiveGroupUsers(groupId, options) {
+  if (!groupId) return [];
+  const bypassCache = Boolean(options && options.bypassCache);
 
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
-  if (!sheet) return [];
-  const data = sheet.getDataRange().getValues();
+  if (!bypassCache) {
+    if (_REQ_CACHE && Object.prototype.hasOwnProperty.call(_REQ_CACHE.usersByGroup, groupId)) {
+      return _REQ_CACHE.usersByGroup[groupId].slice();
+    }
+    const cache = CacheService.getScriptCache();
+    const cached = cache.get(`users_${groupId}`);
+    if (cached) {
+      try {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed)) {
+          recordPerfCache('users', 'HIT');
+          if (_REQ_CACHE) _REQ_CACHE.usersByGroup[groupId] = parsed;
+          return parsed.slice();
+        }
+      } catch (e) {}
+    }
+    recordPerfCache('users', 'MISS');
+  }
+
+  const data = readSheetValuesTracked(SHEETS.USERS);
+  if (!data) return [];
   const list = [];
   for (let i = 1; i < data.length; i++) {
     if (data[i][0] === groupId && data[i][4] === 'active') {
@@ -1187,12 +1612,15 @@ function getActiveGroupUsers(groupId) {
       });
     }
   }
-  if (list.length > 0) cache.put(`users_${groupId}`, JSON.stringify(list), 300);
-  return list;
+  if (!bypassCache) {
+    if (list.length > 0) CacheService.getScriptCache().put(`users_${groupId}`, JSON.stringify(list), 300);
+    if (_REQ_CACHE) _REQ_CACHE.usersByGroup[groupId] = list;
+  }
+  return list.slice();
 }
 
-function getGroupStudents(groupId) {
-  return getActiveGroupUsers(groupId).filter(u => u.role === 'student');
+function getGroupStudents(groupId, options) {
+  return getActiveGroupUsers(groupId, options).filter(u => u.role === 'student');
 }
 
 function hasActiveStudent(groupId) {
@@ -1207,12 +1635,26 @@ function getGroupStudent(groupId) {
 }
 
 function getScheduleConfig(groupId) {
+  if (_REQ_CACHE && Object.prototype.hasOwnProperty.call(_REQ_CACHE.schedConfigByGroup, groupId)) {
+    return Object.assign({}, _REQ_CACHE.schedConfigByGroup[groupId]);
+  }
   const cache = CacheService.getScriptCache();
   const cached = cache.get(`cfg_${groupId}`);
-  if (cached) return JSON.parse(cached);
+  if (cached) {
+    try {
+      const parsed = JSON.parse(cached);
+      if (parsed && typeof parsed === 'object') {
+        recordPerfCache('cfg', 'HIT');
+        if (_REQ_CACHE) _REQ_CACHE.schedConfigByGroup[groupId] = parsed;
+        return Object.assign({}, parsed);
+      }
+    } catch (e) {}
+  }
+  recordPerfCache('cfg', 'MISS');
 
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHED_CONFIG);
-  const data = sheet.getDataRange().getValues();
+  const res = readSheetWithHandleTracked(SHEETS.SCHED_CONFIG);
+  const sheet = res.sheet;
+  const data = res.data || [];
   for (let i = 1; i < data.length; i++) {
     if (data[i][0] === groupId) {
       const cfg = {
@@ -1222,22 +1664,62 @@ function getScheduleConfig(groupId) {
         dailyMax: data[i][4] === '' ? 2 : Number(data[i][4])
       };
       cache.put(`cfg_${groupId}`, JSON.stringify(cfg), 300);
-      return cfg;
+      if (_REQ_CACHE) _REQ_CACHE.schedConfigByGroup[groupId] = cfg;
+      return Object.assign({}, cfg);
     }
   }
-  sheet.appendRow([groupId, 9, 22, 5, 2, '[]']);
+  if (sheet) sheet.appendRow([groupId, 9, 22, 5, 2, '[]']);
   const def = { startHour: 9, endHour: 22, defaultWeeklyMax: 5, dailyMax: 2 };
   cache.put(`cfg_${groupId}`, JSON.stringify(def), 300);
-  return def;
+  if (_REQ_CACHE) _REQ_CACHE.schedConfigByGroup[groupId] = def;
+  return Object.assign({}, def);
 }
 
-function getWeeklyMax(groupId, weekStartStr, defaultMax) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.WEEKLY_RULES);
-  const data = sheet.getDataRange().getValues();
-  for (let i = 1; i < data.length; i++) {
-    if (data[i][0] === groupId && formatDateCell(data[i][1]) === weekStartStr) {
-      return Number(data[i][2]);
+function getWeeklyOverridesMap(groupId, options) {
+  if (!groupId) return {};
+  const bypassCache = Boolean(options && options.bypassCache);
+
+  if (!bypassCache) {
+    if (_REQ_CACHE && Object.prototype.hasOwnProperty.call(_REQ_CACHE.weeklyOverridesByGroup, groupId)) {
+      return Object.assign({}, _REQ_CACHE.weeklyOverridesByGroup[groupId]);
     }
+    const cache = CacheService.getScriptCache();
+    const cached = cache.get(getWeeklyOverridesCacheKey(groupId));
+    if (cached) {
+      try {
+        const parsed = JSON.parse(cached);
+        if (parsed && typeof parsed === 'object') {
+          recordPerfCache('wov', 'HIT');
+          if (_REQ_CACHE) _REQ_CACHE.weeklyOverridesByGroup[groupId] = parsed;
+          return Object.assign({}, parsed);
+        }
+      } catch (e) {}
+    }
+    recordPerfCache('wov', 'MISS');
+  }
+
+  const data = readSheetValuesTracked(SHEETS.WEEKLY_RULES);
+  const map = {};
+  if (data) {
+    for (let i = 1; i < data.length; i++) {
+      if (data[i][0] === groupId) {
+        map[formatDateCell(data[i][1])] = Number(data[i][2]);
+      }
+    }
+  }
+  if (!bypassCache) {
+    try {
+      CacheService.getScriptCache().put(getWeeklyOverridesCacheKey(groupId), JSON.stringify(map), 300);
+    } catch (e) {}
+    if (_REQ_CACHE) _REQ_CACHE.weeklyOverridesByGroup[groupId] = map;
+  }
+  return Object.assign({}, map);
+}
+
+function getWeeklyMax(groupId, weekStartStr, defaultMax, options) {
+  const map = getWeeklyOverridesMap(groupId, options);
+  if (Object.prototype.hasOwnProperty.call(map, weekStartStr)) {
+    return Number(map[weekStartStr]);
   }
   return defaultMax;
 }
@@ -1248,10 +1730,12 @@ function upsertWeeklyMax(groupId, weekStartStr, weeklyMax) {
   for (let i = 1; i < wData.length; i++) {
     if (wData[i][0] === groupId && formatDateCell(wData[i][1]) === weekStartStr) {
       wSheet.getRange(i + 1, 3).setValue(weeklyMax);
+      invalidateWeeklyOverridesCache(groupId);
       return;
     }
   }
   wSheet.appendRow([groupId, "'" + weekStartStr, weeklyMax]);
+  invalidateWeeklyOverridesCache(groupId);
 }
 
 function batchUpsertWeeklyMax(groupId, weeklyOverrides) {
@@ -1287,6 +1771,7 @@ function batchUpsertWeeklyMax(groupId, weeklyOverrides) {
 
   if (changed) {
     wSheet.getRange(1, 1, wData.length, numCols).setValues(wData);
+    invalidateWeeklyOverridesCache(groupId);
   }
 }
 
@@ -1359,16 +1844,29 @@ function padHour(h) {
 
 function invalidateGroupCache(groupId) {
   const cache = CacheService.getScriptCache();
+  invalidateGroupMembersActiveGroupsCache(groupId);
   cache.remove(`courses_${groupId}`);
   cache.remove(`users_${groupId}`);
   cache.remove(`cfg_${groupId}`);
+  cache.remove(getWeeklyOverridesCacheKey(groupId));
   cache.remove(`grp_rec_${groupId}`);
   cache.remove(`grp_name_${groupId}`);
+  if (_REQ_CACHE) {
+    delete _REQ_CACHE.usersByGroup[groupId];
+    delete _REQ_CACHE.schedConfigByGroup[groupId];
+    delete _REQ_CACHE.weeklyOverridesByGroup[groupId];
+    delete _REQ_CACHE.groupRecordById[groupId];
+    delete _REQ_CACHE.groupNameById[groupId];
+    Object.keys(_REQ_CACHE.userByKey).forEach(k => {
+      if (k.startsWith(groupId + ':')) delete _REQ_CACHE.userByKey[k];
+    });
+  }
 }
 
 function cleanupGroupData(groupId) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const affectedMonths = new Set();
+  const memberIds = new Set();
   [SHEETS.GROUPS, SHEETS.LEDGER, SHEETS.USERS, SHEETS.COURSES, SHEETS.SCHEDULES, SHEETS.WEEKLY_RULES, SHEETS.SCHED_CONFIG].forEach(name => {
     const sheet = ss.getSheetByName(name);
     if (!sheet) return;
@@ -1376,6 +1874,9 @@ function cleanupGroupData(groupId) {
     const gCol = (name === SHEETS.LEDGER) ? 2 : (name === SHEETS.SCHEDULES ? 1 : 0);
     for (let i = data.length - 1; i >= 1; i--) {
       if (data[i][gCol] === groupId) {
+        if (name === SHEETS.USERS && data[i][1]) {
+          memberIds.add(String(data[i][1]).trim());
+        }
         if (name === SHEETS.SCHEDULES) {
           const dStr = formatDateCell(data[i][2]);
           if (dStr && dStr.length >= 7) affectedMonths.add(dStr.slice(0, 7));
@@ -1384,11 +1885,15 @@ function cleanupGroupData(groupId) {
       }
     }
   });
+  const memberIdList = Array.from(memberIds);
   invalidateGroupCache(groupId);
+  memberIdList.forEach(uid => invalidateUserCache(groupId, uid));
   const todayYm = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
   invalidateMonthCache(groupId, todayYm, {
     includeAdjacent: true,
-    months: Array.from(affectedMonths)
+    months: Array.from(affectedMonths),
+    skipUsersLookup: true,
+    extraUserIds: memberIdList
   });
 }
 
@@ -1463,13 +1968,38 @@ function appendLedgerRow(txId, groupId, user, txType, courseName, delta, note, r
   sheet.appendRow([txId, new Date(), groupId, user.userId, user.displayName, txType, courseName, delta, note || '', refTxId || '', scheduleId || '', webhookEventId || '']);
 }
 
-function getUser(groupId, userId) {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
-  if (!sheet) return null;
-  const data = sheet.getDataRange().getValues();
+function getUser(groupId, userId, options) {
+  if (!groupId || !userId) return null;
+  const bypassCache = Boolean(options && options.bypassCache);
+  const reqKey = `${groupId}:${userId}`;
+
+  if (!bypassCache) {
+    if (_REQ_CACHE && Object.prototype.hasOwnProperty.call(_REQ_CACHE.userByKey, reqKey)) {
+      return _REQ_CACHE.userByKey[reqKey];
+    }
+    const activeUsers = getActiveGroupUsers(groupId);
+    const matched = activeUsers.find(u => u && u.userId === userId);
+    if (matched) {
+      const activeRec = {
+        groupId: groupId,
+        userId: matched.userId,
+        displayName: matched.displayName,
+        role: matched.role || 'pending',
+        status: matched.status || 'active',
+        updatedAt: matched.updatedAt || '',
+        avatarEmoji: matched.avatarEmoji || '',
+        isGroupAdmin: Boolean(matched.isGroupAdmin)
+      };
+      if (_REQ_CACHE) _REQ_CACHE.userByKey[reqKey] = activeRec;
+      return activeRec;
+    }
+  }
+
+  const data = readSheetValuesTracked(SHEETS.USERS);
+  if (!data) return null;
   for (let i = 1; i < data.length; i++) {
     if (data[i][0] === groupId && data[i][1] === userId) {
-      return {
+      const rec = {
         row: i + 1,
         groupId: data[i][0],
         userId: data[i][1],
@@ -1480,14 +2010,17 @@ function getUser(groupId, userId) {
         avatarEmoji: data[i][6] || '',
         isGroupAdmin: parseSheetBool(data[i][7])
       };
+      if (!bypassCache && _REQ_CACHE) _REQ_CACHE.userByKey[reqKey] = rec;
+      return rec;
     }
   }
+  if (!bypassCache && _REQ_CACHE) _REQ_CACHE.userByKey[reqKey] = null;
   return null;
 }
 
 function upsertUser(groupId, userId, displayName, role, status, forceRole, isGroupAdmin) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
-  const existing = getUser(groupId, userId);
+  const existing = getUser(groupId, userId, { bypassCache: true });
   const now = new Date();
   if (existing) {
     const finalRole = forceRole ? role : existing.role;
@@ -1610,7 +2143,11 @@ function batchUpdateGroupMembers(groupId, updates) {
     affectedUserIds.forEach(uid => invalidateUserCache(groupId, uid));
     invalidateGroupCache(groupId);
     const todayYm = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
-    invalidateMonthCache(groupId, todayYm, { includeAdjacent: true });
+    invalidateMonthCache(groupId, todayYm, {
+      includeAdjacent: true,
+      skipUsersLookup: true,
+      extraUserIds: Object.keys(activeRowMap)
+    });
 
     return { ok: true, updatedCount: updatedCount };
   } finally {
@@ -1620,10 +2157,11 @@ function batchUpdateGroupMembers(groupId, updates) {
 
 function markUserLeft(groupId, userId) {
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
-  const existing = getUser(groupId, userId);
+  const existing = getUser(groupId, userId, { bypassCache: true });
   if (existing) {
     sheet.getRange(existing.row, 5, 1, 2).setValues([['left', new Date()]]);
     invalidateUserCache(groupId, userId);
+    invalidateUserBusyCache(userId);
   }
 }
 

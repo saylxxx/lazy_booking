@@ -1121,4 +1121,293 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await expect(page.locator('#conflictModalBg')).toBeHidden();
     expect(bookCalls).toBe(2);
   });
+
+  test('Case 14：localStorage 唯讀秒開先呈現快取並鎖定寫入，待即時同步回傳後解鎖（防線 1 & 2）', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    const cachedMonth = createBaseMonthData({
+      currentUser: MOCK_ADMIN_STUDENT,
+      monthStr: '2026-12'
+    });
+    const liveMonth = createBaseMonthData({
+      currentUser: MOCK_ADMIN_STUDENT,
+      monthStr: '2026-12',
+      groupName: '即時同步後最新群名'
+    });
+
+    await page.addInitScript(({ groupId, userId, payload }) => {
+      window.liff.getDecodedIDToken = () => ({ sub: userId });
+      localStorage.setItem(`lazy_booking_cache_v1_${groupId}_2026-12`, JSON.stringify({
+        schemaVersion: 1,
+        cachedAt: Date.now(),
+        userId: userId,
+        groupId: groupId,
+        monthStr: '2026-12',
+        payload: payload
+      }));
+    }, { groupId: MOCK_GROUP_ID, userId: MOCK_ADMIN_STUDENT.userId, payload: cachedMonth });
+
+    let releaseLiveApi = null;
+    const liveGate = new Promise(resolve => { releaseLiveApi = resolve; });
+
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        await liveGate;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(liveMonth))
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    await page.goto('/index.html');
+
+    // 1. 本地快取命中後應立刻解除全螢幕 Loading，呈現唯讀畫面與頂部「同步最新課表中...」
+    await expect(page.locator('#loading')).toBeHidden();
+    await expect(page.locator('#syncStatusBar')).toBeVisible();
+    await expect(page.locator('#syncStatusText')).toContainText('同步');
+    await expect(page.locator('#groupNameSubtitle')).toContainText(MOCK_GROUP_NAME);
+
+    // 2. 未完成即時同步前，所有寫入按鈕皆必須維持 disabled
+    await expect(page.locator('#btnMembers')).toBeDisabled();
+    await expect(page.locator('#btnSaveOnly')).toBeDisabled();
+    await expect(page.locator('#btnSaveNotify')).toBeDisabled();
+    await expect(page.locator('#studentControls button[onclick="openSettingsModal()"]')).toBeDisabled();
+    await expect(page.locator('#studentControls button[onclick="openImportModal()"]')).toBeDisabled();
+    await expect(page.locator('#studentControls .stepper button').first()).toBeDisabled();
+
+    // 3. 防線 2：idToken 嚴禁寫入 localStorage / sessionStorage
+    const leakedToken = await page.evaluate(() => {
+      const ls = Object.values(localStorage).join(' ');
+      const ss = Object.values(sessionStorage).join(' ');
+      return ls.includes('MOCK_ID_TOKEN_E2E') || ss.includes('MOCK_ID_TOKEN_E2E');
+    });
+    expect(leakedToken).toBe(false);
+
+    // 4. 放行即時 API 回傳後：解除鎖定、隱藏同步列、更新最新群名並寫回持久化快取
+    releaseLiveApi();
+    await expect(page.locator('#syncStatusBar')).toBeHidden({ timeout: 3000 });
+    await expect(page.locator('#groupNameSubtitle')).toContainText('即時同步後最新群名');
+    await expect(page.locator('#btnMembers')).toBeEnabled();
+    await expect(page.locator('#btnSaveOnly')).toBeEnabled();
+    await expect(page.locator('#btnSaveNotify')).toBeEnabled();
+    await expect(page.locator('#studentControls button[onclick="openSettingsModal()"]')).toBeEnabled();
+
+    const updatedCache = await page.evaluate(gid => {
+      const raw = localStorage.getItem(`lazy_booking_cache_v1_${gid}_2026-12`);
+      return raw ? JSON.parse(raw) : null;
+    }, MOCK_GROUP_ID);
+    expect(updatedCache).not.toBeNull();
+    expect(updatedCache.schemaVersion).toBe(1);
+    expect(updatedCache.userId).toBe(MOCK_ADMIN_STUDENT.userId);
+    expect(updatedCache.payload.groupName).toBe('即時同步後最新群名');
+  });
+
+  test('Case 15：userId 不符或即時 API 降級為 pending 時，必須清空本地快取且不顯示舊資料（防線 1）', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    // 15a. userId 不符：快取為他人資料，不可秒開且必須刪除該快取
+    const otherUserCached = createBaseMonthData({
+      currentUser: MOCK_ADMIN_STUDENT,
+      monthStr: '2026-12'
+    });
+    await page.addInitScript(({ groupId, otherUid, currentUid, payload }) => {
+      window.liff.getDecodedIDToken = () => ({ sub: currentUid });
+      localStorage.setItem(`lazy_booking_cache_v1_${groupId}_2026-12`, JSON.stringify({
+        schemaVersion: 1,
+        cachedAt: Date.now(),
+        userId: otherUid,
+        groupId: groupId,
+        monthStr: '2026-12',
+        payload: payload
+      }));
+    }, {
+      groupId: MOCK_GROUP_ID,
+      otherUid: MOCK_ADMIN_STUDENT.userId,
+      currentUid: MOCK_TRAINER.userId,
+      payload: otherUserCached
+    });
+
+    let releaseMismatchApi = null;
+    const mismatchGate = new Promise(resolve => { releaseMismatchApi = resolve; });
+
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        await mismatchGate;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(createBaseMonthData({ currentUser: MOCK_TRAINER })))
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    await page.goto('/index.html');
+    // 在 API 未回傳前，因 userId 不符，Loading 必須保持顯示（不可呈現他人快取畫面），且不符快取已被移除
+    await page.waitForTimeout(150);
+    await expect(page.locator('#loading')).toBeVisible();
+    const removedOtherCache = await page.evaluate(gid => localStorage.getItem(`lazy_booking_cache_v1_${gid}_2026-12`), MOCK_GROUP_ID);
+    expect(removedOtherCache).toBeNull();
+
+    releaseMismatchApi();
+    await expect(page.locator('#loading')).toBeHidden({ timeout: 3000 });
+    await expect(page.locator('#roleBadge')).toContainText('教練｜🧚‍♀️');
+
+    // 15b. 即時 API 降級為 pending：先寫入同一 userId 的舊 student 快取，重載後 API 回傳 pending -> 清空本地快取並切換降級畫面
+    const downgradedPendingUser = Object.assign({}, MOCK_PENDING_MEMBER, {
+      userId: MOCK_REGULAR_STUDENT.userId,
+      displayName: MOCK_REGULAR_STUDENT.displayName
+    });
+    const staleStudentData = createBaseMonthData({
+      currentUser: MOCK_REGULAR_STUDENT,
+      monthStr: '2026-12'
+    });
+
+    await page.unroute(MOCK_API_URL);
+    await page.addInitScript(({ groupId, uid, payload }) => {
+      window.liff.getDecodedIDToken = () => ({ sub: uid });
+      localStorage.setItem(`lazy_booking_cache_v1_${groupId}_2026-12`, JSON.stringify({
+        schemaVersion: 1,
+        cachedAt: Date.now(),
+        userId: uid,
+        groupId: groupId,
+        monthStr: '2026-12',
+        payload: payload
+      }));
+    }, { groupId: MOCK_GROUP_ID, uid: MOCK_REGULAR_STUDENT.userId, payload: staleStudentData });
+
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        await new Promise(resolve => setTimeout(resolve, 120));
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(createBaseMonthData({
+            currentUser: downgradedPendingUser,
+            slots: {}
+          })))
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    await page.goto('/index.html');
+    await expect(page.locator('#pendingView')).toBeVisible({ timeout: 3000 });
+    await expect(page.locator('#viewCalendar')).toBeHidden();
+    await expect(page.locator('#studentControls')).toBeHidden();
+    await expect(page.locator('#syncStatusBar')).toBeHidden();
+
+    const remainingCacheKeys = await page.evaluate(gid => {
+      const keys = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(`lazy_booking_cache_v1_${gid}_`)) keys.push(k);
+      }
+      return keys;
+    }, MOCK_GROUP_ID);
+    expect(remainingCacheKeys).toEqual([]);
+  });
+
+  test('Case 16：預設不顯示 perf 診斷按鈕；帶 ?perf=1 可展開面板並產出不含個資的 Markdown 報告', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    const capturedPayloads = [];
+    const monthData = createBaseMonthData({ currentUser: MOCK_TRAINER });
+    const mockServerPerf = {
+      coldStart: false,
+      serverTotalMs: 38,
+      authMs: 9,
+      sheetReads: [],
+      cacheHits: {
+        liff_tok: 'HIT',
+        users: 'HIT',
+        ugrps: 'HIT',
+        cal_month: 'HIT',
+        busy: 'HIT'
+      }
+    };
+
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      capturedPayloads.push(req);
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        const body = wrapApiSuccess(monthData);
+        if (req.perf === true) {
+          body._perf = mockServerPerf;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(body)
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    // 16a. 預設網址（無 ?perf=1）：不可送出 perf: true，且不可渲染 #perfFab
+    await page.goto('/index.html');
+    await expect(page.locator('#loading')).toBeHidden();
+    await expect(page.locator('#perfFab')).toHaveCount(0);
+    const firstReq = capturedPayloads.find(p => p.action === 'apiGetMonthData');
+    expect(firstReq).toBeTruthy();
+    expect(firstReq.perf).toBeUndefined();
+
+    // 16b. 帶 ?perf=1：請求附加 perf: true，右下角顯示浮動按鈕，點擊展開面板並產出乾淨 Markdown 報告
+    capturedPayloads.length = 0;
+    await page.goto('/index.html?perf=1');
+    await expect(page.locator('#loading')).toBeHidden();
+    const perfReq = capturedPayloads.find(p => p.action === 'apiGetMonthData');
+    expect(perfReq).toBeTruthy();
+    expect(perfReq.perf).toBe(true);
+
+    const fab = page.locator('#perfFab');
+    await expect(fab).toBeVisible();
+    await expect(fab).toContainText('⏱');
+
+    await fab.click();
+    await expect(page.locator('#perfModalBg')).toBeVisible();
+    await expect(page.locator('#perfCacheChips')).toContainText('cal_month: HIT');
+    await expect(page.locator('#perfCacheChips')).toContainText('busy: HIT');
+    await expect(page.locator('#perfSheetReads')).toContainText('0 次試算表讀取');
+
+    const mdReport = await page.locator('#perfReportTextarea').inputValue();
+    expect(mdReport).toContain('### lazy_booking 效能診斷報告');
+    expect(mdReport).toContain('serverTotalMs：38 ms');
+    expect(mdReport).toContain('authMs：9 ms');
+    expect(mdReport).toContain('cal_month: HIT');
+    expect(mdReport).toContain('0 次試算表讀取');
+
+    // 隱私邊界驗證：嚴禁包含 userId、groupId、groupName、idToken 或顯示名稱
+    expect(mdReport).not.toContain(MOCK_GROUP_ID);
+    expect(mdReport).not.toContain(MOCK_GROUP_NAME);
+    expect(mdReport).not.toContain(MOCK_TRAINER.userId);
+    expect(mdReport).not.toContain(MOCK_TRAINER.displayName);
+    expect(mdReport).not.toContain('MOCK_ID_TOKEN_E2E');
+  });
 });

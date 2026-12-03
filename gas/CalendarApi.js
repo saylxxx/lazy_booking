@@ -50,7 +50,7 @@ function buildSharedMonthPayload(groupId, targetMonth, preloadedSchedulesData) {
     userTagMap[u.userId] = u.avatarEmoji || u.displayName;
   });
 
-  const data = preloadedSchedulesData || SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES).getDataRange().getValues();
+  const data = preloadedSchedulesData || readSheetValuesTracked(SHEETS.SCHEDULES) || [];
 
   const monthDates = getMonthDateList(targetMonth);
   const firstSunday = getSundayStr(parseYmd(monthDates[0]));
@@ -96,14 +96,7 @@ function buildSharedMonthPayload(groupId, targetMonth, preloadedSchedulesData) {
     }
   }
 
-  const wSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.WEEKLY_RULES);
-  const wData = wSheet.getDataRange().getValues();
-  const weeklyLimits = {};
-  for (let i = 1; i < wData.length; i++) {
-    if (wData[i][0] === groupId) {
-      weeklyLimits[formatDateCell(wData[i][1])] = Number(wData[i][2]);
-    }
-  }
+  const weeklyLimits = getWeeklyOverridesMap(groupId);
 
   return {
     hasStudent: hasStudent,
@@ -195,8 +188,7 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump, inclu
             cacheHit = true;
           }
         } else {
-          const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
-          preloadedData = sheet.getDataRange().getValues();
+          preloadedData = readSheetValuesTracked(SHEETS.SCHEDULES) || [];
           let hasNextOpen = false;
           for (let i = 1; i < preloadedData.length; i++) {
             const r = preloadedData[i];
@@ -215,8 +207,7 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump, inclu
         }
       }
     } else {
-      const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
-      preloadedData = sheet.getDataRange().getValues();
+      preloadedData = readSheetValuesTracked(SHEETS.SCHEDULES) || [];
       let hasCurOpen = false;
       let hasNextOpen = false;
       for (let i = 1; i < preloadedData.length; i++) {
@@ -272,7 +263,7 @@ function apiGetMonthData(groupId, userId, displayName, monthStr, autoJump, inclu
     groupUsers.forEach(u => {
       userTagMap[u.userId] = u.avatarEmoji || u.displayName;
     });
-    const exportRows = preloadedData || SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES).getDataRange().getValues();
+    const exportRows = preloadedData || readSheetValuesTracked(SHEETS.SCHEDULES) || [];
     result.exportTextWithOpen = generateFormattedMonthTextFromRows(exportRows, groupId, targetMonth, true, shared.config, userTagMap);
     result.exportTextBookedOnly = generateFormattedMonthTextFromRows(exportRows, groupId, targetMonth, false, shared.config, userTagMap);
   }
@@ -527,7 +518,7 @@ function apiSaveMyEmoji(groupId, userId, displayName, emoji, currentMonthStr) {
       updatedRow[6] = cleanEmoji;
       uSheet.getRange(targetIdx + 1, 1, 1, uNumCols).setValues([updatedRow.slice(0, uNumCols)]);
     }
-    invalidateUserCache(groupId);
+    invalidateUserCache(groupId, userId);
     const targetYm = currentMonthStr || Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
     invalidateMonthCache(groupId, targetYm, { includeAdjacent: true });
 
@@ -606,10 +597,10 @@ function apiSaveStudentMonthChanges(groupId, userId, monthStr, weeklyOverrides, 
       });
     }
 
-    // 學生開課跨群組嚴格防撞（僅比對他群 BOOKED，關閉/封鎖時段不檢查；迴圈外預先讀取一次群組清單）
+    // 學生開課跨群組嚴格防撞（防線 3：寫必穿透，直讀最新 Users 與 Schedules；關閉/封鎖時段不檢查）
     const openingConflicts = [];
     const openingChanges = (changes || []).filter(ch => ch && (ch.status === 'OPEN' || ch.status === 'BOOKED'));
-    const studentActiveGroups = openingChanges.length > 0 ? getUserActiveGroups(user.userId) : [];
+    const studentActiveGroups = openingChanges.length > 0 ? getUserActiveGroups(user.userId, { bypassCache: true }) : [];
     openingChanges.forEach(ch => {
       const found = findCrossGroupConflicts(user.userId, groupId, ch.date, Number(ch.hour), data, studentActiveGroups);
       if (found.length > 0) {
@@ -845,6 +836,7 @@ function apiSaveScheduleSettings(groupId, userId, startHour, endHour, defaultWee
       if (emojiChanged) {
         uSheet.getRange(1, 1, uData.length, uNumCols).setValues(uData);
       }
+      invalidateGroupMembersActiveGroupsCache(groupId, Object.keys(trainerEmojis));
       invalidateUserCache(groupId);
     }
 
@@ -875,7 +867,7 @@ function apiBookSlot(groupId, userId, displayName, monthStr, dateStr, hour, sile
     }
     const config = getScheduleConfig(groupId);
     const weekStartStr = getSundayStr(parseYmd(dateStr));
-    const weeklyMax = getWeeklyMax(groupId, weekStartStr, config.defaultWeeklyMax);
+    const weeklyMax = getWeeklyMax(groupId, weekStartStr, config.defaultWeeklyMax, { bypassCache: true });
     const weekDates = getWeekDateList(weekStartStr);
 
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
@@ -1008,7 +1000,7 @@ function apiCancelOrRescheduleSlot(groupId, userId, displayName, monthStr, oldDa
     }
     const config = getScheduleConfig(groupId);
     const targetWeekStart = getSundayStr(parseYmd(newDateStr || oldDateStr));
-    const weeklyMax = getWeeklyMax(groupId, targetWeekStart, config.defaultWeeklyMax);
+    const weeklyMax = getWeeklyMax(groupId, targetWeekStart, config.defaultWeeklyMax, { bypassCache: true });
     const weekDates = getWeekDateList(targetWeekStart);
 
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
@@ -1541,7 +1533,7 @@ function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRu
       });
 
       Object.keys(weekCounts).forEach(wk => {
-        const wMax = getWeeklyMax(groupId, wk, config.defaultWeeklyMax);
+        const wMax = getWeeklyMax(groupId, wk, config.defaultWeeklyMax, { bypassCache: true });
         if (weekCounts[wk] > wMax) {
           errors.push(`每週上限衝突：${formatShortDate(wk)} 當週共排了 ${weekCounts[wk]} 堂，超過該週上限（${wMax} 堂）`);
         }
@@ -1557,10 +1549,10 @@ function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRu
       };
     }
 
-    // 學生課表匯入跨群組嚴格防撞（僅比對他群 BOOKED；迴圈外預先讀取一次群組清單）
+    // 學生課表匯入跨群組嚴格防撞（防線 3：寫必穿透，直讀最新 Users 與 Schedules）
     const importConflicts = [];
     const importCheckSlots = parsedSlots.filter(ps => ps.status === 'OPEN' || ps.status === 'BOOKED');
-    const studentActiveGroups = importCheckSlots.length > 0 ? getUserActiveGroups(user.userId) : [];
+    const studentActiveGroups = importCheckSlots.length > 0 ? getUserActiveGroups(user.userId, { bypassCache: true }) : [];
     importCheckSlots.forEach(ps => {
       const found = findCrossGroupConflicts(user.userId, groupId, ps.date, Number(ps.hour), sheetData, studentActiveGroups);
       if (found.length > 0) {
@@ -1809,7 +1801,7 @@ function resolveSlotAssociatedStudentIds(groupId, slotRow) {
   if (explicit.length > 0) {
     return explicit.filter(id => id !== TEST_DUMMY_STUDENT_ID);
   }
-  return getGroupStudents(groupId)
+  return getGroupStudents(groupId, { bypassCache: true })
     .map(s => s.userId)
     .filter(id => id && id !== TEST_DUMMY_STUDENT_ID);
 }

@@ -267,7 +267,7 @@ function buildTestToolbarCard(groupId, currentRole, statusNote) {
             height: 'sm',
             action: {
               type: 'postback',
-              label: '🚀 一鍵跑後端全測（27 項）',
+              label: '🚀 一鍵跑後端全測（31 項）',
               data: 'action=test_run_all'
             }
           },

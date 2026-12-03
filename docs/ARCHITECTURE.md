@@ -32,12 +32,12 @@
 
 ## 2. 前端首屏載入流程
 
-1. **資源載入**：`index.html` 依序載入 `style.css`、同步外部 `liff/edge/2/sdk.js`、`config.js`、頁尾 `app.js`。
-2. **LIFF 初始化與驗身**：`DOMContentLoaded` → `initApp()` 顯示全螢幕 Loading → `await liff.init({ liffId })` → 未登入或無 ID Token 時導向 `liff.login()` → 取得 `idToken` 存入 `state.idToken`。
-3. **群組 ID 解析**：`resolveInitialGroupId()` 依序取 URL `?groupId=` → `liff.getContext().groupId` → `localStorage['lazy_booking_last_group']`。
-4. **首次 API 請求**：`loadMonth('', true)` 透過 `callGasApi('apiGetMonthData', { monthStr: '', autoJump: true })` 以 `POST text/plain` 呼叫 `GAS_API_URL`（20s 逾時）。
-5. **後端驗證與組裝**：`handleCalendarApiPost()` 驗證 `idToken` → 若帶入已登記 `groupId` 且非 active 則靜默建檔為 `pending` → 解析使用者作用中群組（多群未定回 `NEED_SELECT`）→ `apiGetMonthData()` 處理教練跳月、讀／建 `cal_month_*` 快取並動態附加 `myBusySlots`。
-6. **畫面渲染與背景作業**：`applyMonthData()` 依身分選初始頁籤（`pending` 降級頁／學生 `calendar`／教練 `overview`）→ `renderAll()` 繪製並關閉 Loading → 寫入 `state.monthCache` → 延遲 `1800ms` 預載下月（`scheduleNextMonthPrefetch`）；若帶 `?openTab=members` 且具管理權則自動開啟成員管理 Modal。
+1. **資源載入**：`index.html` 載入 `style.css`，並以 `defer` 依序載入外部 `liff/edge/2/sdk.js`、`config.js`、`app.js`（不阻斷 HTML 解析）。
+2. **LIFF 初始化與驗身**：`DOMContentLoaded` → `initApp()` 檢查 `?perf=1`／`localStorage['lazy_booking_perf']` → `await liff.init({ liffId })` → 未登入或無 ID Token 時導向 `liff.login()` → `idToken` 僅存記憶體，並透過 `getDecodedIDToken().sub` 取得 `decodedUserId`。
+3. **群組 ID 與唯讀秒開（SWR）**：`resolveInitialGroupId()` 依序取 URL `?groupId=` → `liff.getContext().groupId` → `localStorage['lazy_booking_last_group']`。若命中 `lazy_booking_cache_v1_{groupId}_{yyyy-MM}` 且 `schemaVersion`、24h TTL、`decodedUserId === cached.userId` 皆相符，立刻以唯讀模式渲染（關閉 Loading、鎖定所有寫入按鈕、頂部顯示同步狀態列）。
+4. **即時 API 請求**：透過 `callGasApi('apiGetMonthData', { monthStr: '', autoJump: true })` 以 `POST text/plain` 呼叫 `GAS_API_URL`（20s 逾時；`?perf=1` 時附加 `perf: true`）。
+5. **後端驗證與組裝**：`doPost` 入口重置請求快取、`finally` 清空 → `handleCalendarApiPost()` 驗證 `idToken`（TTL 受 `exp` 限制）→ 靜默報到 → 依請求快取與 `ugrps_*`/`users_*`/`cal_month_*`/`busy_*`/`wov_*` 組裝回應（熱快取命中 0 讀表；僅 `perf: true` 回傳無個資 `_perf`）。
+6. **解鎖與背景作業**：即時回傳成功後解鎖寫入按鈕、覆寫持久化快取並延遲 `1800ms` 預載下月；若回傳 `pending`、`NEED_SELECT`、驗證失敗或異常，立即清除該群組本地快取並切換降級／選擇畫面。
 
 ---
 
@@ -81,15 +81,18 @@
 
 ## 5. 快取與鎖定機制
 
-### 後端 `CacheService.getScriptCache()`
+### 後端 `CacheService.getScriptCache()` 與請求層級快取
 | Key 命名規則 | TTL | 失效時機 / 備註 |
 |---|---|---|
-| `cal_month_{groupId}_{yyyy-MM}` | `60s` | `invalidateMonthCache()`（排課異動、扣課／沖銷、設定、符號、成員更新、清空）；限 <98KB，僅存群組共享資料 |
-| `liff_tok_{sha256(idToken)}` | `300s` | 自然過期；快取 LINE ID Token 驗證結果 |
-| `req_{reqId}` | `300s` | 自然過期；寫入型 API 冪等回應快取（<90KB） |
+| `cal_month_{groupId}_{yyyy-MM}` | `300s` | `invalidateMonthCache()`（排課異動、扣課／沖銷、設定、符號、成員更新、清空）；限 <98KB，僅存群組共享資料 |
+| `busy_{userId}_{yyyy-MM}` | `300s` | `invalidateMonthCache()` 同步清除全群 active 成員該月鍵、`invalidateUserBusyCache()`；僅供讀取，寫入撞課必穿透 |
+| `ugrps_{userId}` | `300s` | `invalidateUserCache()`、`invalidateGroupCache()`、`syncGroupName()`、群組登記／重置；寫入撞課必穿透 |
+| `wov_{groupId}` | `300s` | `upsertWeeklyMax()`、`batchUpsertWeeklyMax()`、`invalidateConfigCache()`、`invalidateGroupCache()`；寫入檢核必穿透 |
+| `liff_tok_{sha256(idToken)}` | `≤300s` | `min(300, max(0, exp - now - 5))`，`≤0` 不寫入；快取 LINE ID Token 驗票結果 |
+| `req_{reqId}` | `300s` | 自然過期；寫入型 API 冪等回應快取（<90KB，不含 `_perf`） |
 | `evt_{webhookEventId}` | `300s` | 自然過期；LINE Webhook 事件去重 |
 | `undo_{undoId}` | `600s` | 執行復原後 `remove` 或過期；單次操作復原快照 |
-| `users_{groupId}` | `300s` | `invalidateUserCache()` / `invalidateGroupCache()`（`user_{gid}_{uid}` 僅作清除相容，`getUser` 未讀快取） |
+| `users_{groupId}` | `300s` | `invalidateUserCache()` / `invalidateGroupCache()`；`getUser()` 優先查找此快取 |
 | `cfg_{groupId}` / `courses_{groupId}` | `300s` | `invalidateConfigCache()` / `invalidateGroupCache()` |
 | `grp_rec_{groupId}` / `grp_name_{groupId}` | `3600s` / `21600s` | `invalidateGroupRecordCache()` / `invalidateGroupCache()`；群名查無時負快取 `600s` |
 | `active_grp_{userId}` | `21600s` | 切換或指定群組覆寫、`clearUserPreferredGroup()` |
@@ -97,7 +100,8 @@
 | `add_course_{groupId}_{userId}` | `300s` | 送出專項名稱或取消時 `remove` |
 | `cal_sess_{uuid}` / `test_run_all_lock_{groupId}` | `21600s` / `60s` | 舊版月曆連結備援 / `/test` 全測防重（結束 `finally` 移除） |
 
-- **前端快取**：`state.monthCache[yyyy-MM]`（記憶體 SWR，寫入後依 `affectedMonths` 或全清失效）、`localStorage['lazy_booking_last_group']`。
+- **請求層級快取（`_REQ_CACHE`）**：於 `doGet`/`doPost`（及直呼 `handleCalendarApiPost`）入口 `resetRequestCache()`、`finally` 強制 `clearRequestCache()`，涵蓋單次請求內 `Users`、群組解析、群名、設定與週覆寫。
+- **前端快取**：記憶體 `state.monthCache[yyyy-MM]`；`localStorage['lazy_booking_cache_v1_{groupId}_{yyyy-MM}']`（`schemaVersion: 1`、24h TTL、LRU 上限 6 筆、僅供唯讀秒開，不含 `idToken`）；`localStorage['lazy_booking_last_group']`；`localStorage['lazy_booking_perf']`。
 
 ### `LockService.getScriptLock()` 使用位置
 - **`tryLock(15000)`**：`Main.js` `doPost()`（Webhook 事件迴圈）、`Backup.js` `runWeeklyBackup()`。

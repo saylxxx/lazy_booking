@@ -937,6 +937,193 @@ function runSelfTests() {
           '27. 其他成員命中共享快取時不可污染取得前一位使用者的 myBusySlots'
         );
       });
+
+      // 測試 28：Task 08 防線 2 & 4 — liff_tok_* TTL 受 exp 上限約束與請求層級快取清理
+      runCase(28, 'Token 快取 TTL 受 exp 限制與請求快取隔離', () => {
+        const nowSec = 1700000000;
+        assert(computeTokenCacheTtl(nowSec + 600, nowSec) === 300, '28. 剩餘 >305 秒時 TTL 上限應為 300 秒');
+        assert(computeTokenCacheTtl(nowSec + 120, nowSec) === 115, '28. 剩餘 120 秒時應扣 5 秒緩衝為 115 秒');
+        assert(computeTokenCacheTtl(nowSec + 5, nowSec) === 0, '28. 剩餘 <=5 秒時 TTL 應為 0（不快取）');
+        assert(computeTokenCacheTtl(nowSec - 10, nowSec) === 0, '28. 已過期 Token TTL 應為 0');
+        assert(computeTokenCacheTtl(0, nowSec) === 0, '28. 缺少 exp 時 TTL 應為 0');
+
+        resetRequestCache(true, false, Date.now());
+        assert(isRequestCacheActive() === true && isRequestPerfEnabled() === true, '28. resetRequestCache 應啟動請求層級快取與 perf');
+        clearRequestCache();
+        assert(isRequestCacheActive() === false && isRequestPerfEnabled() === false, '28. clearRequestCache 必須徹底清空請求快取防熱實例汙染');
+      });
+
+      // 測試 29：Task 08 快取建立與失效一致性（users / ugrps / busy / wov）
+      runCase(29, 'Users/ugrps/busy/wov 快取建立與寫入失效一致性', () => {
+        const cache = CacheService.getScriptCache();
+        invalidateGroupCache(SANDBOX_CROSS_G1);
+        invalidateGroupCache(SANDBOX_CROSS_G2);
+        invalidateUserCache(SANDBOX_CROSS_G2, CROSS_HYBRID_UID);
+        invalidateMonthCache(SANDBOX_CROSS_G2, '2026-12', { includeAdjacent: true });
+
+        // 首次查詢建立 users / ugrps / cal_month / busy / wov
+        const firstRead = apiGetMonthData(SANDBOX_CROSS_G2, CROSS_HYBRID_UID, '跨群混合者', '2026-12', false);
+        assert(firstRead.ok === true, '29. 首次查詢應成功');
+        assert(Boolean(cache.get(`users_${SANDBOX_CROSS_G2}`)), '29. 應建立 users_{groupId} 快取');
+        assert(Boolean(cache.get(getUserActiveGroupsCacheKey(CROSS_HYBRID_UID))), '29. 應建立 ugrps_{userId} 快取');
+        assert(Boolean(cache.get(getBusyCacheKey(CROSS_HYBRID_UID, '2026-12'))), '29. 應建立 busy_{userId}_{ym} 快取');
+        assert(Boolean(cache.get(getWeeklyOverridesCacheKey(SANDBOX_CROSS_G2))), '29. 應建立 wov_{groupId} 快取');
+
+        // 1. 週覆寫寫入後 wov_{groupId} 應立即失效且讀取反映新上限
+        const saveWov = apiSaveStudentMonthChanges(
+          SANDBOX_CROSS_G2,
+          CROSS_STU_B,
+          '2026-12',
+          { '2026-12-06': 4 },
+          2,
+          [],
+          false,
+          true
+        );
+        assert(saveWov.ok === true && saveWov.weeklyLimits['2026-12-06'] === 4, '29. 週覆寫更新後應使 wov 快取失效並立即反映新值 4');
+
+        // 2. 在 G1 新增一筆可排並由 CROSS_HYBRID_UID 認領前，先重建 G2 的 busy 快取；認領 G1 後 G2 應立即看到新的跨群忙碌
+        apiGetMonthData(SANDBOX_CROSS_G2, CROSS_HYBRID_UID, '跨群混合者', '2026-12', false);
+        assert(Boolean(cache.get(getBusyCacheKey(CROSS_HYBRID_UID, '2026-12'))), '29. 應存在 CROSS_HYBRID_UID 2026-12 busy 快取');
+
+        const openNewG1 = apiSaveStudentMonthChanges(
+          SANDBOX_CROSS_G1,
+          CROSS_HYBRID_UID,
+          '2026-12',
+          {},
+          2,
+          [{ date: '2026-12-10', hour: 16, status: 'OPEN' }],
+          false,
+          true
+        );
+        assert(openNewG1.ok === true, '29. G1 開放 12/10 16:00 應成功');
+        const bookNewG1 = apiBookSlot(SANDBOX_CROSS_G1, CROSS_TR_1, '跨群教練1', '2026-12', '2026-12-10', 16, true);
+        assert(bookNewG1.ok === true, '29. G1 教練認領 12/10 16:00 應成功');
+        assert(cache.get(getBusyCacheKey(CROSS_HYBRID_UID, '2026-12')) === null, '29. G1 排課異動後應同步清除群組成員的 busy_{uid}_{ym} 快取');
+
+        const g2AfterBook = apiGetMonthData(SANDBOX_CROSS_G2, CROSS_HYBRID_UID, '跨群混合者', '2026-12', false);
+        assert(
+          g2AfterBook.myBusySlots &&
+          Array.isArray(g2AfterBook.myBusySlots['2026-12-10_16']) &&
+          g2AfterBook.myBusySlots['2026-12-10_16'].some(b => b.groupId === SANDBOX_CROSS_G1),
+          '29. busy 快取失效後重讀 G2 應立即顯示 G1 12/10 16:00 忙碌'
+        );
+
+        // 3. 成員權限異動應同步清除 ugrps 與 users 快取
+        const ugrpsBefore = cache.get(getUserActiveGroupsCacheKey(CROSS_TR_2));
+        if (!ugrpsBefore) getUserActiveGroups(CROSS_TR_2);
+        assert(Boolean(cache.get(getUserActiveGroupsCacheKey(CROSS_TR_2))), '29. 應先建立 CROSS_TR_2 的 ugrps 快取');
+        const memUpd = batchUpdateGroupMembers(SANDBOX_CROSS_G2, [
+          { userId: CROSS_TR_2, role: 'trainer', isGroupAdmin: true }
+        ]);
+        assert(memUpd.ok === true, '29. 批次更新成員權限應成功');
+        assert(cache.get(getUserActiveGroupsCacheKey(CROSS_TR_2)) === null, '29. 成員異動後應立即清除 ugrps_{uid} 快取');
+        assert(cache.get(`users_${SANDBOX_CROSS_G2}`) === null, '29. 成員異動後應立即清除 users_{groupId} 快取');
+      });
+
+      // 測試 30：Task 08 防線 3 — 寫入 API 撞課檢核必穿透快取
+      runCase(30, '寫入 API 撞課檢核不依賴快取（防線 3 穿透驗證）', () => {
+        const cache = CacheService.getScriptCache();
+        // 刻意汙染快取：把 CROSS_HYBRID_UID 與 CROSS_STU_B 的 busy 與 ugrps 寫成空值／單群舊資料
+        cache.put(getBusyCacheKey(CROSS_HYBRID_UID, '2026-12'), '{}', 300);
+        cache.put(getUserActiveGroupsCacheKey(CROSS_HYBRID_UID), JSON.stringify([
+          { groupId: SANDBOX_CROSS_G2, groupName: '汙染假快取', role: 'trainer', isGroupAdmin: false }
+        ]), 300);
+        cache.put(getBusyCacheKey(CROSS_STU_B, '2026-12'), '{}', 300);
+        cache.put(getUserActiveGroupsCacheKey(CROSS_STU_B), JSON.stringify([
+          { groupId: SANDBOX_CROSS_G1, groupName: '汙染假快取', role: 'student', isGroupAdmin: false }
+        ]), 300);
+
+        // 即使快取被刻意塞空，教練於 G2 認領與 G1 撞課的 12/06 10:00 仍必須直讀最新表並攔截
+        const blockedBook = apiBookSlot(SANDBOX_CROSS_G2, CROSS_HYBRID_UID, '跨群混合者', '2026-12', '2026-12-06', 10, true);
+        assert(
+          blockedBook.ok === false &&
+          blockedBook.errorCode === 'CROSS_GROUP_CONFLICT' &&
+          blockedBook.conflictTarget === 'trainer',
+          '30. 即使 busy/ugrps 快取被汙染為空，apiBookSlot 仍必須直讀試算表擋下教練撞課'
+        );
+
+        // 即使快取被刻意塞空，學生於 G1 開放與 G2 撞課的 12/07 10:00 仍必須直讀最新表並攔截
+        const blockedOpen = apiSaveStudentMonthChanges(
+          SANDBOX_CROSS_G1,
+          CROSS_STU_B,
+          '2026-12',
+          {},
+          2,
+          [{ date: '2026-12-07', hour: 10, status: 'OPEN' }],
+          false,
+          true
+        );
+        assert(
+          blockedOpen.ok === false &&
+          blockedOpen.errorCode === 'CROSS_GROUP_CONFLICT' &&
+          blockedOpen.conflictTarget === 'self',
+          '30. 即使 busy/ugrps 快取被汙染為空，apiSaveStudentMonthChanges 仍必須直讀試算表擋下學生開課撞課'
+        );
+
+        // 清除刻意寫入的汙染快取
+        invalidateUserCache(SANDBOX_CROSS_G1, CROSS_HYBRID_UID);
+        invalidateUserCache(SANDBOX_CROSS_G2, CROSS_HYBRID_UID);
+        invalidateUserCache(SANDBOX_CROSS_G1, CROSS_STU_B);
+        invalidateUserCache(SANDBOX_CROSS_G2, CROSS_STU_B);
+        invalidateMonthCache(SANDBOX_CROSS_G2, '2026-12', { includeAdjacent: true });
+      });
+
+      // 測試 31：Task 08 ?perf=1 零干擾、隱私邊界與熱快取 0 讀表驗證
+      runCase(31, 'perf 埋點零干擾、隱私邊界與熱快取 0 讀表', () => {
+        const sig = signDeviceCredential(SANDBOX_CROSS_G2, CROSS_HYBRID_UID);
+
+        // 第 1 次請求（未帶 perf）：預熱所有快取，且回應絕不可含 _perf
+        const firstOut = handleCalendarApiPost({
+          action: 'apiGetMonthData',
+          groupId: SANDBOX_CROSS_G2,
+          userId: CROSS_HYBRID_UID,
+          sig: sig,
+          monthStr: '2026-12',
+          autoJump: false
+        });
+        const firstJson = JSON.parse(firstOut.getContent());
+        assert(firstJson.ok === true, '31. 未帶 perf 的首次 API 請求應成功');
+        assert(!Object.prototype.hasOwnProperty.call(firstJson, '_perf'), '31. 預設未帶 perf 時回應嚴禁包含 _perf');
+        assert(isRequestCacheActive() === false, '31. 請求結束後請求層級快取必須已清空');
+
+        // 第 2 次請求（帶 perf: true，熱快取命中）：必須回傳完整 _perf、不含敏感個資、且 sheetReads.length === 0
+        const warmOut = handleCalendarApiPost({
+          action: 'apiGetMonthData',
+          groupId: SANDBOX_CROSS_G2,
+          userId: CROSS_HYBRID_UID,
+          sig: sig,
+          monthStr: '2026-12',
+          autoJump: false,
+          perf: true
+        });
+        const warmJson = JSON.parse(warmOut.getContent());
+        assert(warmJson.ok === true, '31. 帶 perf: true 的熱快取查詢應成功');
+        assert(warmJson._perf && typeof warmJson._perf === 'object', '31. 帶 perf: true 時應回傳 _perf 物件');
+        assert(typeof warmJson._perf.coldStart === 'boolean', '31. _perf.coldStart 應為 boolean');
+        assert(typeof warmJson._perf.serverTotalMs === 'number', '31. _perf.serverTotalMs 應為 number');
+        assert(typeof warmJson._perf.authMs === 'number', '31. _perf.authMs 應為 number');
+        assert(Array.isArray(warmJson._perf.sheetReads) && warmJson._perf.sheetReads.length === 0, '31. 熱快取二次查詢 apiGetMonthData 時 sheetReads.length 必須為 0');
+        assert(
+          warmJson._perf.cacheHits &&
+          warmJson._perf.cacheHits.cal_month === 'HIT' &&
+          warmJson._perf.cacheHits.busy === 'HIT' &&
+          warmJson._perf.cacheHits.ugrps === 'HIT' &&
+          warmJson._perf.cacheHits.users === 'HIT',
+          '31. 熱快取命中時 cal_month/busy/ugrps/users 皆應標記為 HIT'
+        );
+
+        const perfStr = JSON.stringify(warmJson._perf);
+        assert(
+          perfStr.indexOf(CROSS_HYBRID_UID) === -1 &&
+          perfStr.indexOf(SANDBOX_CROSS_G2) === -1 &&
+          perfStr.indexOf(SANDBOX_CROSS_G1) === -1 &&
+          perfStr.indexOf('跨群混合者') === -1 &&
+          perfStr.indexOf(sig) === -1,
+          '31. _perf 嚴禁包含 userId、groupId、姓名或簽章等個資'
+        );
+        assert(isRequestCacheActive() === false && isRequestPerfEnabled() === false, '31. perf 請求結束後必須重置請求快取與埋點上下文');
+      });
     } finally {
       cleanupGroupData(SANDBOX_CROSS_G1);
       cleanupGroupData(SANDBOX_CROSS_G2);
@@ -968,7 +1155,7 @@ function runSelfTests() {
   const passed = results.filter(r => r.ok).length;
   const failedItems = results.filter(r => !r.ok);
   const failed = failedItems.length;
-  const ok = failed === 0 && total === 27;
+  const ok = failed === 0 && total === 31;
   const elapsedMs = Date.now() - startedAt;
   const elapsedSec = (elapsedMs / 1000).toFixed(1);
   const slowestTop3 = results
@@ -993,6 +1180,7 @@ function runSelfTests() {
     lines.push('• Test 16～17：能力映射隔離、虛擬替身與雙鎖防呆 PASS');
     lines.push('• Test 18～24：群組登記、靜默入列、RBAC 成員管理、防污染與 Backup PASS');
     lines.push('• Test 25～27：跨群組個人總課表、雙向嚴格防撞與 myBusySlots 防污染 PASS');
+    lines.push('• Test 28～31：Task 08 Token exp、四重快取失效、寫入穿透與 perf 0 讀表 PASS');
     if (slowestText) {
       lines.push(`⏱️ 最慢前 3 項：${slowestText}`);
     }

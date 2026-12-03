@@ -2,17 +2,19 @@
 // 2. Web 入口：doGet 提供 LIFF 導引頁，doPost 處理 API 與 Webhook
 // ==========================================
 function doGet(e) {
-  const params = (e && e.parameter) || {};
-  const groupId = params.groupId || '';
-  const openTab = params.openTab || '';
-  const liffUrl = buildLiffCalendarUrl(groupId, openTab);
-  const safeHref = liffUrl ? liffUrl.replace(/"/g, '&quot;') : '';
+  resetRequestCache(false, false, Date.now());
+  try {
+    const params = (e && e.parameter) || {};
+    const groupId = params.groupId || '';
+    const openTab = params.openTab || '';
+    const liffUrl = buildLiffCalendarUrl(groupId, openTab);
+    const safeHref = liffUrl ? liffUrl.replace(/"/g, '&quot;') : '';
 
-  const actionHtml = safeHref
-    ? `<a class="btn" href="${safeHref}">前往 LINE 開啟排課月曆</a>`
-    : `<div class="warn">尚未設定 LIFF_ID，請管理員於 GAS 指令碼屬性補齊 LIFF_ID。</div>`;
+    const actionHtml = safeHref
+      ? `<a class="btn" href="${safeHref}">前往 LINE 開啟排課月曆</a>`
+      : `<div class="warn">尚未設定 LIFF_ID，請管理員於 GAS 指令碼屬性補齊 LIFF_ID。</div>`;
 
-  const html = `<!DOCTYPE html>
+    const html = `<!DOCTYPE html>
 <html lang="zh-TW">
 <head>
   <meta charset="UTF-8" />
@@ -39,18 +41,29 @@ function doGet(e) {
 </body>
 </html>`;
 
-  return HtmlService.createHtmlOutput(html)
-    .setTitle('課程排課月曆')
-    .addMetaTag('viewport', 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no')
-    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+    return HtmlService.createHtmlOutput(html)
+      .setTitle('課程排課月曆')
+      .addMetaTag('viewport', 'width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no')
+      .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+  } finally {
+    clearRequestCache();
+  }
 }
 
 function doPost(e) {
+  const reqStartedAt = Date.now();
+  const isColdStart = !_GAS_INSTANCE_WARM;
+  _GAS_INSTANCE_WARM = true;
+  resetRequestCache(false, isColdStart, reqStartedAt);
+
   try {
     const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : '{}';
     const body = JSON.parse(raw);
 
     if (body && (body.action || body.apiAction) && !Array.isArray(body.events)) {
+      if (body.perf === true) {
+        enableRequestPerf();
+      }
       return handleCalendarApiPost(body);
     }
 
@@ -77,6 +90,8 @@ function doPost(e) {
     }
   } catch (err) {
     logError('', 'doPost', err.toString(), e && e.postData ? e.postData.contents : '');
+  } finally {
+    clearRequestCache();
   }
 
   return ContentService.createTextOutput(JSON.stringify({ status: 'ok' }))
@@ -88,31 +103,54 @@ function jsonResponse(obj) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
+function attachPerfIfEnabled_(respObj, payload) {
+  if (payload && payload.perf === true && isRequestPerfEnabled()) {
+    const report = buildPerfReport();
+    if (report) {
+      respObj._perf = report;
+    }
+  }
+  return respObj;
+}
+
 function handleCalendarApiPost(payload) {
   const action = (payload && (payload.action || payload.apiAction)) || '';
+  const perfRequested = Boolean(payload && payload.perf === true);
+  const ownsReqScope = !isRequestCacheActive();
+  if (ownsReqScope) {
+    const isColdStart = !_GAS_INSTANCE_WARM;
+    _GAS_INSTANCE_WARM = true;
+    resetRequestCache(perfRequested, isColdStart, Date.now());
+  } else if (perfRequested) {
+    enableRequestPerf();
+  }
+
   try {
+    const authStartedAt = Date.now();
     let verifiedUserId = null;
     try {
       verifiedUserId = resolveVerifiedUserId(payload);
     } catch (authErr) {
+      setPerfAuthMs(Date.now() - authStartedAt);
       if (authErr && authErr.message === 'AUTH_INVALID_TOKEN') {
-        return jsonResponse({
+        return jsonResponse(attachPerfIfEnabled_({
           ok: false,
           errorCode: 'AUTH_INVALID_TOKEN',
           message: '登入已過期，請重新驗證',
           error: '登入已過期，請重新驗證'
-        });
+        }, payload));
       }
       throw authErr;
     }
 
     if (!verifiedUserId) {
-      return jsonResponse({
+      setPerfAuthMs(Date.now() - authStartedAt);
+      return jsonResponse(attachPerfIfEnabled_({
         ok: false,
         errorCode: 'AUTH_INVALID_TOKEN',
         message: '登入已過期，請重新驗證',
         error: '登入已過期，請重新驗證'
-      });
+      }, payload));
     }
 
     const requestedGroupId = String(payload.groupId || '').trim();
@@ -131,39 +169,41 @@ function handleCalendarApiPost(payload) {
     }
 
     const grpRes = resolveActiveGroupForUser(verifiedUserId, requestedGroupId);
+    setPerfAuthMs(Date.now() - authStartedAt);
+
     if (action === 'getPersonalSchedule' || action === 'apiGetPersonalSchedule') {
       // 允許在 NEED_SELECT（多群組尚未選定單一群組）時直接讀取個人跨群組總課表
       const personalData = apiGetPersonalSchedule(verifiedUserId, payload.yearMonth || payload.monthStr);
       if (personalData && personalData.ok === false && personalData.errorCode) {
-        return jsonResponse({
+        return jsonResponse(attachPerfIfEnabled_({
           ok: false,
           errorCode: personalData.errorCode,
           message: personalData.message || '讀取個人總課表失敗',
           error: personalData.message || '讀取個人總課表失敗'
-        });
+        }, payload));
       }
-      return jsonResponse({
+      return jsonResponse(attachPerfIfEnabled_({
         ok: true,
         activeGroupId: grpRes.groupId || requestedGroupId || '',
         groups: grpRes.groups || (personalData && personalData.groups) || [],
         data: personalData
-      });
+      }, payload));
     }
 
     if (grpRes.status === 'NO_GROUP') {
-      return jsonResponse({
+      return jsonResponse(attachPerfIfEnabled_({
         ok: false,
         errorCode: 'NO_GROUP',
         message: '請先在 LINE 群組中啟用機器人並完成登記或成員報到',
         error: '請先在 LINE 群組中啟用機器人並完成登記或成員報到'
-      });
+      }, payload));
     }
     if (grpRes.status === 'NEED_SELECT') {
-      return jsonResponse({
+      return jsonResponse(attachPerfIfEnabled_({
         ok: true,
         needSelectGroup: true,
         groups: grpRes.groups
-      });
+      }, payload));
     }
 
     const resolvedGroupId = grpRes.groupId;
@@ -183,6 +223,12 @@ function handleCalendarApiPost(payload) {
     if (payload.reqId && writeActions.includes(action)) {
       const cachedResp = CacheService.getScriptCache().get('req_' + payload.reqId);
       if (cachedResp) {
+        if (perfRequested) {
+          try {
+            const parsedCached = JSON.parse(cachedResp);
+            return jsonResponse(attachPerfIfEnabled_(parsedCached, payload));
+          } catch (e) {}
+        }
         return ContentService.createTextOutput(cachedResp).setMimeType(ContentService.MimeType.JSON);
       }
     }
@@ -249,7 +295,7 @@ function handleCalendarApiPost(payload) {
     }
 
     if (data && data.needSelectGroup === true) {
-      return jsonResponse({ ok: true, needSelectGroup: true, groups: data.groups || [] });
+      return jsonResponse(attachPerfIfEnabled_({ ok: true, needSelectGroup: true, groups: data.groups || [] }, payload));
     }
     if (data && data.ok === false && data.errorCode) {
       const errResp = {
@@ -260,7 +306,7 @@ function handleCalendarApiPost(payload) {
       };
       if (data.conflictTarget) errResp.conflictTarget = data.conflictTarget;
       if (Array.isArray(data.conflicts)) errResp.conflicts = data.conflicts;
-      return jsonResponse(errResp);
+      return jsonResponse(attachPerfIfEnabled_(errResp, payload));
     }
 
     const respObj = {
@@ -269,27 +315,36 @@ function handleCalendarApiPost(payload) {
       groups: grpRes.groups,
       data: data
     };
-    const jsonStr = JSON.stringify(respObj);
+    const jsonStrWithoutPerf = JSON.stringify(respObj);
     if (payload.reqId && writeActions.includes(action)) {
       try {
-        if (jsonStr.length < 90000) {
-          CacheService.getScriptCache().put('req_' + payload.reqId, jsonStr, 300);
+        if (jsonStrWithoutPerf.length < 90000) {
+          CacheService.getScriptCache().put('req_' + payload.reqId, jsonStrWithoutPerf, 300);
         }
       } catch (e) {}
     }
 
-    return ContentService.createTextOutput(jsonStr)
+    if (perfRequested) {
+      attachPerfIfEnabled_(respObj, payload);
+      return jsonResponse(respObj);
+    }
+
+    return ContentService.createTextOutput(jsonStrWithoutPerf)
       .setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     const safeLogPayload = payload ? Object.assign({}, payload, { idToken: payload.idToken ? '[REDACTED]' : '' }) : {};
     logError((payload && payload.groupId) || '', 'CAL_API_' + action, err.toString(), JSON.stringify(safeLogPayload));
     const msg = (err && err.message) ? err.message : String(err);
-    return jsonResponse({
+    return jsonResponse(attachPerfIfEnabled_({
       ok: false,
       errorCode: msg === 'AUTH_INVALID_TOKEN' ? 'AUTH_INVALID_TOKEN' : 'API_ERROR',
       message: msg,
       error: msg
-    });
+    }, payload));
+  } finally {
+    if (ownsReqScope) {
+      clearRequestCache();
+    }
   }
 }
 

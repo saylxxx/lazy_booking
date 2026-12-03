@@ -1,7 +1,13 @@
 const LAST_GROUP_STORAGE_KEY = 'lazy_booking_last_group';
+const PERSISTENT_CACHE_PREFIX = 'lazy_booking_cache_v1_';
+const PERSISTENT_CACHE_SCHEMA_VERSION = 1;
+const PERSISTENT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const PERSISTENT_CACHE_MAX_ENTRIES = 6;
+const PERF_STORAGE_KEY = 'lazy_booking_perf';
 
 const state = {
   idToken: '',
+  decodedUserId: '',
   groupId: '',
   groupName: '',
   groups: [],
@@ -11,6 +17,7 @@ const state = {
   currentTab: '',
   monthData: null,
   monthCache: {},
+  isCacheReadOnly: false,
   syncingSlots: new Set(),
   activeWrites: 0,
   prefetchTimer: null,
@@ -35,7 +42,19 @@ const state = {
   personalData: null,
   personalMonthStr: '',
   personalFilter: 'all',
-  personalLoading: false
+  personalLoading: false,
+  perfEnabled: false,
+  perf: {
+    initStartMs: 0,
+    liffInitMs: null,
+    cachePaintMs: null,
+    apiClientMs: null,
+    serverTotalMs: null,
+    networkOverheadMs: null,
+    totalInteractiveMs: null,
+    lastServerPerf: null,
+    cacheHitOnBoot: false
+  }
 };
 
 function escapeHtml(str) {
@@ -132,10 +151,385 @@ function renderCalendar() {
   renderAll();
 }
 
+function isPerfEnabled() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('perf') === '1') return true;
+  } catch (e) {}
+  try {
+    if (localStorage.getItem(PERF_STORAGE_KEY) === '1') return true;
+  } catch (e) {}
+  return false;
+}
+
+function resolveDecodedUserId(idToken) {
+  try {
+    if (window.liff && typeof window.liff.getDecodedIDToken === 'function') {
+      const decoded = window.liff.getDecodedIDToken();
+      if (decoded && decoded.sub) {
+        return String(decoded.sub).trim();
+      }
+    }
+  } catch (e) {}
+
+  try {
+    if (typeof idToken === 'string') {
+      const parts = idToken.split('.');
+      if (parts.length === 3 && parts[1]) {
+        const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+        const payload = JSON.parse(atob(padded));
+        if (payload && payload.sub) {
+          return String(payload.sub).trim();
+        }
+      }
+    }
+  } catch (e) {}
+
+  return '';
+}
+
+function getPersistentCacheKey(groupId, monthStr) {
+  return `${PERSISTENT_CACHE_PREFIX}${groupId}_${monthStr}`;
+}
+
+function clearPersistentMonthCache(groupId, months) {
+  try {
+    if (groupId && Array.isArray(months) && months.length > 0) {
+      months.forEach(m => {
+        if (m) localStorage.removeItem(getPersistentCacheKey(groupId, String(m).slice(0, 7)));
+      });
+      return;
+    }
+    const prefix = groupId ? `${PERSISTENT_CACHE_PREFIX}${groupId}_` : PERSISTENT_CACHE_PREFIX;
+    const toRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(prefix)) toRemove.push(k);
+    }
+    toRemove.forEach(k => localStorage.removeItem(k));
+  } catch (e) {}
+}
+
+function prunePersistentMonthCacheLru() {
+  try {
+    const entries = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith(PERSISTENT_CACHE_PREFIX)) continue;
+      let cachedAt = 0;
+      try {
+        const parsed = JSON.parse(localStorage.getItem(k) || 'null');
+        cachedAt = parsed && typeof parsed.cachedAt === 'number' ? parsed.cachedAt : 0;
+      } catch (e) {
+        cachedAt = 0;
+      }
+      entries.push({ key: k, cachedAt: cachedAt });
+    }
+    if (entries.length <= PERSISTENT_CACHE_MAX_ENTRIES) return;
+    entries.sort((a, b) => a.cachedAt - b.cachedAt);
+    const excess = entries.length - PERSISTENT_CACHE_MAX_ENTRIES;
+    for (let i = 0; i < excess; i++) {
+      localStorage.removeItem(entries[i].key);
+    }
+  } catch (e) {}
+}
+
+function readPersistentMonthCache(groupId, decodedUserId, preferredMonthStr) {
+  // 防線 1：未完成 decodedIdToken.sub 核對前絕不允許使用持久化快取
+  if (!groupId || !decodedUserId) return null;
+  try {
+    const prefix = `${PERSISTENT_CACHE_PREFIX}${groupId}_`;
+    const candidates = [];
+    const prefKey = preferredMonthStr ? getPersistentCacheKey(groupId, preferredMonthStr) : '';
+
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith(prefix)) continue;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(localStorage.getItem(k) || 'null');
+      } catch (e) {
+        localStorage.removeItem(k);
+        continue;
+      }
+
+      const now = Date.now();
+      const expired = !parsed ||
+        parsed.schemaVersion !== PERSISTENT_CACHE_SCHEMA_VERSION ||
+        typeof parsed.cachedAt !== 'number' ||
+        (now - parsed.cachedAt) > PERSISTENT_CACHE_TTL_MS;
+
+      if (expired) {
+        localStorage.removeItem(k);
+        continue;
+      }
+
+      if (!parsed.userId || String(parsed.userId).trim() !== decodedUserId) {
+        localStorage.removeItem(k);
+        continue;
+      }
+
+      const payload = parsed.payload;
+      const curUser = payload && (payload.currentUser || payload.user);
+      if (!payload || !curUser || (curUser.role !== 'student' && curUser.role !== 'trainer') || !payload.slots || !Array.isArray(payload.monthDates)) {
+        localStorage.removeItem(k);
+        continue;
+      }
+
+      candidates.push({ key: k, entry: parsed, isPreferred: k === prefKey });
+    }
+
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => {
+      if (a.isPreferred !== b.isPreferred) return a.isPreferred ? -1 : 1;
+      return (b.entry.cachedAt || 0) - (a.entry.cachedAt || 0);
+    });
+    return candidates[0].entry;
+  } catch (e) {
+    return null;
+  }
+}
+
+function writePersistentMonthCache(groupId, data) {
+  if (!groupId || !data || !data.monthStr) return;
+  const curUser = data.currentUser || data.user;
+  if (!curUser || !curUser.userId || (curUser.role !== 'student' && curUser.role !== 'trainer')) {
+    clearPersistentMonthCache(groupId);
+    return;
+  }
+  try {
+    const sanitized = Object.assign({}, data);
+    delete sanitized._perf;
+    delete sanitized.idToken;
+    const record = {
+      schemaVersion: PERSISTENT_CACHE_SCHEMA_VERSION,
+      cachedAt: Date.now(),
+      userId: String(curUser.userId),
+      groupId: String(groupId),
+      monthStr: String(data.monthStr),
+      payload: sanitized
+    };
+    localStorage.setItem(getPersistentCacheKey(groupId, data.monthStr), JSON.stringify(record));
+    prunePersistentMonthCacheLru();
+  } catch (e) {}
+}
+
+function hideScheduleWorkspaceForReset() {
+  ['viewCalendar', 'viewOverview', 'viewPersonal', 'pendingView', 'studentControls', 'trainerControls', 'studentBottomBar', 'noStudentBanner', 'rescheduleBanner'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = 'none';
+  });
+}
+
 function updateSyncBar() {
   const bar = document.getElementById('syncStatusBar');
+  const txt = document.getElementById('syncStatusText');
   if (!bar) return;
-  bar.style.display = state.activeWrites > 0 ? 'flex' : 'none';
+  const visible = state.activeWrites > 0 || state.isCacheReadOnly;
+  if (txt) {
+    txt.textContent = state.isCacheReadOnly ? '同步最新課表中...' : '同步中...';
+  }
+  bar.style.display = visible ? 'flex' : 'none';
+}
+
+function applyReadOnlyLockState() {
+  const locked = Boolean(state.isCacheReadOnly);
+  const selectors = [
+    '#btnMembers',
+    '#btnSaveOnly',
+    '#btnSaveNotify',
+    '#studentControls .stepper button',
+    '#studentControls button[onclick="openImportModal()"]',
+    '#studentControls button[onclick="openSettingsModal()"]',
+    '#trainerControls button[onclick="openMyEmojiModal()"]',
+    '#weekRuleBox .stepper button'
+  ];
+  selectors.forEach(sel => {
+    document.querySelectorAll(sel).forEach(el => {
+      el.disabled = locked;
+    });
+  });
+}
+
+function formatPerfDuration(ms) {
+  if (ms === null || ms === undefined || isNaN(Number(ms))) return '—';
+  const n = Math.round(Number(ms));
+  return n >= 1000 ? `${(n / 1000).toFixed(2)}s` : `${n}ms`;
+}
+
+function buildPerfMarkdownReport() {
+  const p = state.perf || {};
+  const srv = p.lastServerPerf || null;
+  const lines = [
+    '### lazy_booking 效能診斷報告',
+    `- 首屏模式：${p.cacheHitOnBoot ? 'LocalStorage 唯讀秒開 + 背景同步' : '即時載入'}`,
+    `- 冷啟動 (coldStart)：${srv ? (srv.coldStart ? 'true' : 'false') : 'N/A'}`,
+    `- liffInitMs：${p.liffInitMs !== null ? p.liffInitMs + ' ms' : 'N/A'}`,
+    `- cachePaintMs：${p.cachePaintMs !== null ? p.cachePaintMs + ' ms' : 'N/A'}`,
+    `- apiClientMs：${p.apiClientMs !== null ? p.apiClientMs + ' ms' : 'N/A'}`,
+    `- serverTotalMs：${p.serverTotalMs !== null ? p.serverTotalMs + ' ms' : 'N/A'}`,
+    `- authMs：${srv && srv.authMs !== undefined ? srv.authMs + ' ms' : 'N/A'}`,
+    `- networkOverheadMs：${p.networkOverheadMs !== null ? p.networkOverheadMs + ' ms' : 'N/A'}`,
+    `- totalInteractiveMs：${p.totalInteractiveMs !== null ? p.totalInteractiveMs + ' ms' : 'N/A'}`
+  ];
+
+  const cacheHits = (srv && srv.cacheHits && typeof srv.cacheHits === 'object') ? srv.cacheHits : {};
+  const cacheKeys = Object.keys(cacheHits);
+  lines.push('');
+  lines.push('#### Cache Hits');
+  if (cacheKeys.length === 0) {
+    lines.push('- （無快取紀錄）');
+  } else {
+    cacheKeys.forEach(k => {
+      lines.push(`- ${k}: ${cacheHits[k] === 'HIT' ? 'HIT' : 'MISS'}`);
+    });
+  }
+
+  const sheetReads = (srv && Array.isArray(srv.sheetReads)) ? srv.sheetReads : [];
+  lines.push('');
+  lines.push(`#### Sheet Reads (${sheetReads.length})`);
+  if (sheetReads.length === 0) {
+    lines.push('- 0 次試算表讀取');
+  } else {
+    sheetReads.forEach(r => {
+      lines.push(`- ${r.sheet}: ${r.rows} rows (${r.ms} ms)`);
+    });
+  }
+  return lines.join('\n');
+}
+
+function ensurePerfUiMounted() {
+  if (!state.perfEnabled) return;
+  if (!document.getElementById('perfFab')) {
+    const fab = document.createElement('button');
+    fab.id = 'perfFab';
+    fab.type = 'button';
+    fab.className = 'perf-fab';
+    fab.textContent = '⏱ --';
+    fab.addEventListener('click', openPerfModal);
+    document.body.appendChild(fab);
+  }
+  if (!document.getElementById('perfModalBg')) {
+    const modalBg = document.createElement('div');
+    modalBg.id = 'perfModalBg';
+    modalBg.className = 'modal-bg';
+    modalBg.addEventListener('click', closeModals);
+    modalBg.innerHTML = `
+      <div class="modal" onclick="event.stopPropagation()">
+        <h3>⏱️ 首屏效能診斷 (?perf=1)</h3>
+        <div id="perfMetricsGrid" class="perf-metrics-grid"></div>
+        <div class="perf-section-title">Cache 命中狀態</div>
+        <div id="perfCacheChips" class="perf-chips"></div>
+        <div class="perf-section-title">試算表讀取清單</div>
+        <div id="perfSheetReads" class="perf-reads-list"></div>
+        <div class="perf-section-title">Markdown 報告（不含個資）</div>
+        <textarea id="perfReportTextarea" class="perf-report-box" readonly></textarea>
+        <div class="modal-actions modal-actions-top">
+          <button id="btnCopyPerfReport" class="btn-primary" type="button" onclick="copyPerfReport()">📋 複製 Markdown 報告</button>
+          <button class="btn-cancel" type="button" onclick="closeModalById('perfModalBg')">↩️ 關閉</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(modalBg);
+  }
+}
+
+function updatePerfUi() {
+  if (!state.perfEnabled) return;
+  ensurePerfUiMounted();
+  const fab = document.getElementById('perfFab');
+  if (fab) {
+    const labelMs = state.perf.totalInteractiveMs !== null
+      ? state.perf.totalInteractiveMs
+      : (state.perf.cachePaintMs !== null ? state.perf.cachePaintMs : state.perf.apiClientMs);
+    fab.textContent = `⏱ ${formatPerfDuration(labelMs)}`;
+  }
+  const modalBg = document.getElementById('perfModalBg');
+  if (modalBg && modalBg.style.display === 'flex') {
+    renderPerfModalContent();
+  }
+}
+
+function renderPerfModalContent() {
+  const p = state.perf || {};
+  const srv = p.lastServerPerf || null;
+  const grid = document.getElementById('perfMetricsGrid');
+  if (grid) {
+    const cards = [
+      { label: '可操作總時間', value: formatPerfDuration(p.totalInteractiveMs) },
+      { label: '本地秒開', value: formatPerfDuration(p.cachePaintMs) },
+      { label: 'LIFF Init', value: formatPerfDuration(p.liffInitMs) },
+      { label: 'API 總耗時', value: formatPerfDuration(p.apiClientMs) },
+      { label: '後端耗時', value: formatPerfDuration(p.serverTotalMs) },
+      { label: '網路開銷', value: formatPerfDuration(p.networkOverheadMs) },
+      { label: '後端驗身', value: formatPerfDuration(srv ? srv.authMs : null) },
+      { label: '冷啟動', value: srv ? (srv.coldStart ? 'COLD' : 'WARM') : '—' }
+    ];
+    grid.innerHTML = cards.map(c => `
+      <div class="perf-metric-card">
+        <div class="perf-metric-label">${escapeHtml(c.label)}</div>
+        <div class="perf-metric-value">${escapeHtml(c.value)}</div>
+      </div>
+    `).join('');
+  }
+
+  const chipsEl = document.getElementById('perfCacheChips');
+  if (chipsEl) {
+    const hits = (srv && srv.cacheHits && typeof srv.cacheHits === 'object') ? srv.cacheHits : {};
+    const keys = Object.keys(hits);
+    if (keys.length === 0) {
+      chipsEl.innerHTML = `<span class="perf-chip miss">尚無紀錄</span>`;
+    } else {
+      chipsEl.innerHTML = keys.map(k => {
+        const isHit = hits[k] === 'HIT';
+        return `<span class="perf-chip ${isHit ? 'hit' : 'miss'}">${escapeHtml(k)}: ${isHit ? 'HIT' : 'MISS'}</span>`;
+      }).join('');
+    }
+  }
+
+  const readsEl = document.getElementById('perfSheetReads');
+  if (readsEl) {
+    const reads = (srv && Array.isArray(srv.sheetReads)) ? srv.sheetReads : [];
+    if (reads.length === 0) {
+      readsEl.textContent = '0 次試算表讀取 🎉';
+    } else {
+      readsEl.innerHTML = reads.map(r => (
+        `<div>• ${escapeHtml(r.sheet)}: ${Number(r.rows) || 0} rows (${Number(r.ms) || 0}ms)</div>`
+      )).join('');
+    }
+  }
+
+  const ta = document.getElementById('perfReportTextarea');
+  if (ta) {
+    ta.value = buildPerfMarkdownReport();
+  }
+}
+
+function openPerfModal() {
+  if (!state.perfEnabled) return;
+  ensurePerfUiMounted();
+  renderPerfModalContent();
+  const modalBg = document.getElementById('perfModalBg');
+  if (modalBg) modalBg.style.display = 'flex';
+}
+
+async function copyPerfReport() {
+  const ta = document.getElementById('perfReportTextarea');
+  const text = (ta && ta.value) ? ta.value : buildPerfMarkdownReport();
+  if (ta) {
+    ta.value = text;
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, 99999);
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast('✅ 已複製效能 Markdown 報告！', 'success');
+  } catch (e) {
+    try { document.execCommand('copy'); } catch (err) {}
+    showToast('✅ 已複製效能 Markdown 報告！', 'success');
+  }
 }
 
 function showToast(message, type, durationMs) {
@@ -159,14 +553,17 @@ function getNextMonthStr(monthStr) {
 function invalidateFrontendMonthCache(months, clearAll) {
   if (clearAll) {
     state.monthCache = {};
+    clearPersistentMonthCache(state.groupId);
     return;
   }
   if (Array.isArray(months) && months.length > 0) {
     months.forEach(m => {
       if (m) delete state.monthCache[String(m).slice(0, 7)];
     });
+    clearPersistentMonthCache(state.groupId, months);
   } else if (state.currentMonthStr) {
     delete state.monthCache[state.currentMonthStr];
+    clearPersistentMonthCache(state.groupId, [state.currentMonthStr]);
   }
 }
 
@@ -326,7 +723,7 @@ window.addEventListener('beforeunload', function (e) {
 // ==========================================
 // 統一 API 呼叫層（text/plain POST，無 CORS Preflight）
 // ==========================================
-async function callGasApi(action, payload = {}, isWrite = false) {
+async function callGasApi(action, payload = {}, isWrite = false, apiOptions = {}) {
   const apiUrl = (window.APP_CONFIG && window.APP_CONFIG.GAS_API_URL) || '';
   if (!apiUrl || apiUrl.includes('YOUR_DEPLOYMENT_ID')) {
     throw new Error('尚未設定有效的 GAS_API_URL，請確認 web/config.js 設定。');
@@ -335,18 +732,23 @@ async function callGasApi(action, payload = {}, isWrite = false) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 20000);
   const reqId = isWrite ? genReqId() : '';
+  const bodyObj = {
+    action,
+    idToken: state.idToken,
+    groupId: state.groupId,
+    reqId,
+    ...payload
+  };
+  if (state.perfEnabled) {
+    bodyObj.perf = true;
+  }
 
+  const t0 = performance.now();
   try {
     const res = await fetch(apiUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({
-        action,
-        idToken: state.idToken,
-        groupId: state.groupId,
-        reqId,
-        ...payload
-      }),
+      body: JSON.stringify(bodyObj),
       signal: controller.signal
     });
     clearTimeout(timer);
@@ -355,8 +757,29 @@ async function callGasApi(action, payload = {}, isWrite = false) {
       throw new Error(`伺服器回應異常 (HTTP ${res.status})`);
     }
     const json = await res.json();
+    const apiClientMs = Math.round(performance.now() - t0);
+
+    if (state.perfEnabled) {
+      const serverPerf = (json && json._perf && typeof json._perf === 'object') ? json._perf : null;
+      if (apiOptions && apiOptions.trackBootPerf) {
+        state.perf.apiClientMs = apiClientMs;
+        if (serverPerf) {
+          state.perf.serverTotalMs = Number(serverPerf.serverTotalMs);
+          state.perf.networkOverheadMs = Math.max(0, apiClientMs - state.perf.serverTotalMs);
+          state.perf.lastServerPerf = serverPerf;
+        }
+      } else if (serverPerf) {
+        state.perf.lastServerPerf = serverPerf;
+      }
+      updatePerfUi();
+    }
 
     if (json.errorCode === 'AUTH_INVALID_TOKEN') {
+      clearPersistentMonthCache(state.groupId);
+      state.isCacheReadOnly = false;
+      state.monthData = null;
+      updateSyncBar();
+      hideScheduleWorkspaceForReset();
       if (window.liff && typeof window.liff.login === 'function') {
         window.liff.login({ redirectUri: window.location.href });
       }
@@ -364,6 +787,11 @@ async function callGasApi(action, payload = {}, isWrite = false) {
     }
 
     if (json.needSelectGroup === true) {
+      clearPersistentMonthCache(state.groupId);
+      state.isCacheReadOnly = false;
+      state.monthData = null;
+      updateSyncBar();
+      hideScheduleWorkspaceForReset();
       state.groups = json.groups || [];
       openGroupSelectModal(state.groups, true);
       return { needSelectGroup: true, groups: state.groups };
@@ -419,6 +847,13 @@ function resolveInitialGroupId() {
 }
 
 async function initApp() {
+  const bootStartMs = performance.now();
+  state.perfEnabled = isPerfEnabled();
+  state.perf.initStartMs = bootStartMs;
+  if (state.perfEnabled) {
+    ensurePerfUiMounted();
+  }
+
   showLoading(true, '⏳ 正在驗證 LINE 身分...', '請稍候，正在啟動排課月曆');
 
   const cfg = window.APP_CONFIG || {};
@@ -432,19 +867,25 @@ async function initApp() {
   }
 
   try {
+    const tLiff0 = performance.now();
     await window.liff.init({ liffId: cfg.LIFF_ID });
+    if (state.perfEnabled) {
+      state.perf.liffInitMs = Math.round(performance.now() - tLiff0);
+    }
 
     if (!window.liff.isLoggedIn()) {
       window.liff.login({ redirectUri: window.location.href });
       return;
     }
 
+    // 防線 2：idToken 僅存記憶體，嚴禁寫入 localStorage / sessionStorage
     const idToken = window.liff.getIDToken();
     if (!idToken) {
       window.liff.login({ redirectUri: window.location.href });
       return;
     }
     state.idToken = idToken;
+    state.decodedUserId = resolveDecodedUserId(idToken);
 
     const resolvedGroupId = resolveInitialGroupId();
     if (resolvedGroupId) {
@@ -454,14 +895,33 @@ async function initApp() {
       } catch (e) {}
     }
 
-    await loadMonth('', true);
+    // 防線 1：僅於 liff.init() 完成且 decodedIdToken.sub === cached.userId 時，才以唯讀模式秒開快取
+    const cachedEntry = readPersistentMonthCache(state.groupId, state.decodedUserId, getTodayMonthStr());
+    if (cachedEntry && cachedEntry.payload) {
+      state.isCacheReadOnly = true;
+      state.perf.cacheHitOnBoot = true;
+      applyMonthData(cachedEntry.payload, true, { fromCache: true });
+      showLoading(false);
+      updateSyncBar();
+      if (state.perfEnabled) {
+        state.perf.cachePaintMs = Math.round(performance.now() - bootStartMs);
+        updatePerfUi();
+      }
+      await loadMonth('', true, { backgroundSync: true, trackBootPerf: true, bootStartMs: bootStartMs });
+    } else {
+      await loadMonth('', true, { trackBootPerf: true, bootStartMs: bootStartMs });
+    }
   } catch (err) {
     if (err && err.message === 'AUTH_REDIRECT') return;
     showFatalError('LIFF 初始化失敗', (err && err.message) ? err.message : String(err));
   }
 }
 
-window.addEventListener('DOMContentLoaded', initApp);
+if (document.readyState === 'loading') {
+  window.addEventListener('DOMContentLoaded', initApp);
+} else {
+  initApp();
+}
 
 // ==========================================
 // 資料載入與多群組選擇
@@ -469,6 +929,8 @@ window.addEventListener('DOMContentLoaded', initApp);
 async function loadMonth(monthStr, autoJump, options) {
   const opts = options || {};
   const skipCache = opts.skipCache === true;
+  const backgroundSync = opts.backgroundSync === true;
+  const trackBootPerf = opts.trackBootPerf === true;
   const prevBtn = document.getElementById('btnPrevMonth');
   const nextBtn = document.getElementById('btnNextMonth');
 
@@ -477,36 +939,55 @@ async function loadMonth(monthStr, autoJump, options) {
   state.rescheduleFrom = null;
   document.getElementById('rescheduleBanner').style.display = 'none';
 
-  // Stale-While-Revalidate：若目標月份已有前端快取，瞬間渲染並於背景靜默確認更新
-  if (monthStr && !autoJump && !skipCache && state.monthCache[monthStr]) {
-    applyMonthData(state.monthCache[monthStr], false);
+  // Stale-While-Revalidate：若目標月份已有前端記憶體快取，瞬間渲染並於背景靜默確認更新
+  if (monthStr && !autoJump && !skipCache && !backgroundSync && state.monthCache[monthStr]) {
+    applyMonthData(state.monthCache[monthStr], false, { fromCache: false });
     showLoading(false);
     silentRefreshMonth(monthStr);
     scheduleNextMonthPrefetch(monthStr);
     return;
   }
 
-  if (prevBtn) prevBtn.disabled = true;
-  if (nextBtn) nextBtn.disabled = true;
-  showLoading(true, '⏳ 載入排課月曆中...', '正在同步整月課表');
+  if (!backgroundSync) {
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
+    showLoading(true, '⏳ 載入排課月曆中...', '正在同步整月課表');
+  }
 
   try {
     const data = await callGasApi('apiGetMonthData', {
       displayName: state.displayName,
       monthStr: monthStr || '',
       autoJump: autoJump === true
-    }, false);
+    }, false, { trackBootPerf: trackBootPerf });
 
     if (!data || data.needSelectGroup) {
+      state.isCacheReadOnly = false;
+      updateSyncBar();
       showLoading(false);
       return;
     }
 
-    applyMonthData(data, true);
-    if (data.monthStr && !isPendingView()) {
+    state.isCacheReadOnly = false;
+    updateSyncBar();
+    applyMonthData(data, true, { fromCache: false });
+
+    const effectiveGroupId = data.activeGroupId || state.groupId;
+    if (isPendingView()) {
+      // 防線 1：即時回應降級為 pending 時，立即清空本地快取
+      clearPersistentMonthCache(effectiveGroupId);
+    } else if (data.monthStr) {
       state.monthCache[data.monthStr] = data;
+      writePersistentMonthCache(effectiveGroupId, data);
     }
+
     showLoading(false);
+    if (trackBootPerf && state.perfEnabled) {
+      const startMs = opts.bootStartMs || state.perf.initStartMs || performance.now();
+      state.perf.totalInteractiveMs = Math.round(performance.now() - startMs);
+      updatePerfUi();
+    }
+
     if (!isPendingView()) {
       scheduleNextMonthPrefetch(data.monthStr);
     }
@@ -521,6 +1002,13 @@ async function loadMonth(monthStr, autoJump, options) {
     }
   } catch (err) {
     if (err && err.message === 'AUTH_REDIRECT') return;
+    if (state.isCacheReadOnly || (err && err.errorCode === 'NO_GROUP')) {
+      clearPersistentMonthCache(state.groupId);
+      state.isCacheReadOnly = false;
+      state.monthData = null;
+      updateSyncBar();
+      hideScheduleWorkspaceForReset();
+    }
     if (err && err.errorCode === 'NO_GROUP') {
       showFatalError('尚未綁定訓練群組', err.message || '請先在 LINE 群組中啟用機器人並發送任一訊息完成綁定。');
     } else if (err && err.message === 'TIMEOUT') {
@@ -529,12 +1017,16 @@ async function loadMonth(monthStr, autoJump, options) {
       showFatalError('讀取課表失敗', (err && err.message) ? err.message : String(err));
     }
   } finally {
-    if (prevBtn) prevBtn.disabled = false;
-    if (nextBtn) nextBtn.disabled = false;
+    if (!backgroundSync) {
+      if (prevBtn) prevBtn.disabled = false;
+      if (nextBtn) nextBtn.disabled = false;
+    }
   }
 }
 
-function applyMonthData(data, initTabIfEmpty) {
+function applyMonthData(data, initTabIfEmpty, options) {
+  const opts = options || {};
+  state.isCacheReadOnly = opts.fromCache === true;
   state.monthData = data;
   const currentUser = getCurrentUser();
   if (currentUser) {
@@ -697,6 +1189,7 @@ function shiftMonth(deltaMonths) {
 }
 
 function adjDailyMax(delta) {
+  if (state.isCacheReadOnly) return;
   state.draftDailyMax = Math.max(1, Math.min(8, state.draftDailyMax + delta));
   document.getElementById('dailyMaxVal').textContent = state.draftDailyMax;
   renderAll();
@@ -923,6 +1416,7 @@ function renderAll() {
   if (state.activeModalDate && document.getElementById('dayModalBg').style.display === 'flex') {
     renderDayModalContent(state.activeModalDate);
   }
+  applyReadOnlyLockState();
 }
 
 function renderMonthGrid() {
@@ -1016,15 +1510,18 @@ function renderOverviewList() {
     daySlots.forEach(s => {
       const slotKey = `${dStr}_${s.hour}`;
       const isSyncing = state.syncingSlots.has(slotKey);
+      const isReadOnly = state.isCacheReadOnly === true;
       const syncCls = isSyncing ? ' is-syncing' : '';
+      const roCls = isReadOnly ? ' is-readonly' : '';
+      const roAttr = isReadOnly ? ' aria-disabled="true"' : '';
 
       if (s.status === 'BOOKED') {
         const isMine = s.trainerId === state.userId;
         const isReschedSrc = state.rescheduleFrom && state.rescheduleFrom.date === dStr && state.rescheduleFrom.hour === s.hour;
         const tag = escapeHtml(s.trainerTag || s.trainerName);
-        const rightText = isSyncing ? '同步中...' : (isMine ? '管理 ▸' : '已預約');
+        const rightText = isSyncing ? '同步中...' : (isReadOnly ? '同步中...' : (isMine ? '管理 ▸' : '已預約'));
         html += `
-          <div class="ov-slot booked ${isMine ? 'mine' : ''} ${isReschedSrc ? 'resched-src' : ''}${syncCls}" data-slot-key="${slotKey}" ${isSyncing ? '' : `onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)"`}>
+          <div class="ov-slot booked ${isMine ? 'mine' : ''} ${isReschedSrc ? 'resched-src' : ''}${syncCls}${roCls}" data-slot-key="${slotKey}"${roAttr} ${(isSyncing || isReadOnly) ? '' : `onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)"`}>
             <span>${padHour(s.hour)}｜${tag}${isReschedSrc ? '（改期原時段）' : ''}</span>
             <span style="font-size:11px;">${rightText}</span>
           </div>
@@ -1041,7 +1538,7 @@ function renderOverviewList() {
 
         if (!isStudent && !isSyncing && hasOtherBusy) {
           html += `
-            <div class="ov-slot open other-busy" data-slot-key="${slotKey}" onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)">
+            <div class="ov-slot open other-busy${roCls}" data-slot-key="${slotKey}"${roAttr} ${isReadOnly ? '' : `onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)"`}>
               <span>${padHour(s.hour)}｜⛔ 他群有課：${busyGroupName}</span>
               <span style="font-size:11px; font-weight:700;">撞課阻擋</span>
             </div>
@@ -1054,10 +1551,10 @@ function renderOverviewList() {
             </div>
           `;
         } else {
-          const actionText = isSyncing ? '同步中...' : (isStudent ? '編輯 ▸' : (state.rescheduleFrom ? '點此改期 ▸' : '點一下認領 ▸'));
+          const actionText = isSyncing ? '同步中...' : (isReadOnly ? '同步中...' : (isStudent ? '編輯 ▸' : (state.rescheduleFrom ? '點此改期 ▸' : '點一下認領 ▸')));
           const busyHint = (isStudent && hasOtherBusy) ? ` <span class="busy-tag">（⛔ 他群：${busyGroupName}）</span>` : '';
           html += `
-            <div class="ov-slot open${hasOtherBusy ? ' other-busy' : ''}${syncCls}" data-slot-key="${slotKey}" ${isSyncing ? '' : `onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)"`}>
+            <div class="ov-slot open${hasOtherBusy ? ' other-busy' : ''}${syncCls}${roCls}" data-slot-key="${slotKey}"${roAttr} ${(isSyncing || isReadOnly) ? '' : `onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)"`}>
               <span>${padHour(s.hour)}｜🟢 待認領${busyHint}</span>
               <span style="font-size:12px; font-weight:700;">${actionText}</span>
             </div>
@@ -1077,6 +1574,7 @@ function renderOverviewList() {
 }
 
 function onOverviewSlotClick(dateStr, hour, triggerEl) {
+  if (state.isCacheReadOnly) return;
   if (isStudentView()) {
     openDayModal(dateStr);
   } else {
@@ -1166,14 +1664,20 @@ function renderDayModalContent(dateStr) {
     if (isSyncing) {
       cls += ' is-syncing';
       label = `${padHour(h)}｜⏳ 同步中`;
+    } else if (state.isCacheReadOnly) {
+      cls += ' is-readonly';
     }
 
-    html += `<div class="${cls}" data-slot-key="${slotKey}" ${isSyncing ? '' : `onclick="onModalSlotClick('${dateStr}', ${h}, this)"`}>${label}</div>`;
+    const disabledSlot = isSyncing || state.isCacheReadOnly;
+    const roAttr = state.isCacheReadOnly ? ' aria-disabled="true"' : '';
+    html += `<div class="${cls}" data-slot-key="${slotKey}"${roAttr} ${disabledSlot ? '' : `onclick="onModalSlotClick('${dateStr}', ${h}, this)"`}>${label}</div>`;
   }
   listEl.innerHTML = html;
+  applyReadOnlyLockState();
 }
 
 function adjSelectedWeekMax(delta) {
+  if (state.isCacheReadOnly) return;
   if (!state.activeModalDate) return;
   const wk = getSundayStr(state.activeModalDate);
   const cur = getEffectiveWeeklyMax(wk);
@@ -1182,6 +1686,7 @@ function adjSelectedWeekMax(delta) {
 }
 
 function onModalSlotClick(dateStr, hour, triggerEl) {
+  if (state.isCacheReadOnly) return;
   if (isStudentView()) {
     const key = `${dateStr}_${hour}`;
     const baseSlot = state.monthData.slots[key] || { status: 'BLOCKED' };
@@ -1206,7 +1711,7 @@ function onModalSlotClick(dateStr, hour, triggerEl) {
 }
 
 function handleCoachSlotAction(dateStr, hour, triggerEl) {
-  if (state.inFlight) return;
+  if (state.isCacheReadOnly || state.inFlight) return;
   const caps = getUserCapabilities();
   if (!caps.canBookSlots && !(caps.canPreviewTrainerView && state.previewAsTrainer)) return;
   const key = `${dateStr}_${hour}`;
@@ -1311,7 +1816,7 @@ async function handleTimeoutRecovery(fallbackMsg) {
 // 樂觀更新與非同步寫入操作（單格層級快照回滾 ＋ 細粒度同步鎖定）
 // ==========================================
 async function execBook(dateStr, hour, triggerEl) {
-  if (!state.monthData || !state.monthData.slots) return;
+  if (state.isCacheReadOnly || !state.monthData || !state.monthData.slots) return;
   const key = `${dateStr}_${hour}`;
   if (state.syncingSlots.has(key)) return;
 
@@ -1379,7 +1884,7 @@ async function execBook(dateStr, hour, triggerEl) {
 }
 
 async function execCancelOrReschedule(oldDate, oldHour, newDate, newHour, triggerBtn) {
-  if (!state.monthData || !state.monthData.slots) return;
+  if (state.isCacheReadOnly || !state.monthData || !state.monthData.slots) return;
   const oldKey = `${oldDate}_${oldHour}`;
   const newKey = newDate ? `${newDate}_${newHour}` : '';
   if (state.syncingSlots.has(oldKey) || (newKey && state.syncingSlots.has(newKey))) return;
@@ -1471,7 +1976,7 @@ async function execCancelOrReschedule(oldDate, oldHour, newDate, newHour, trigge
 }
 
 async function execUndo() {
-  if (state.inFlight || !state.lastUndoId) return;
+  if (state.isCacheReadOnly || state.inFlight || !state.lastUndoId) return;
   state.inFlight = true;
   state.activeWrites++;
   updateSyncBar();
@@ -1520,7 +2025,7 @@ async function execUndo() {
 }
 
 function openMyEmojiModal() {
-  if (!getUserCapabilities().canSetEmoji) return;
+  if (state.isCacheReadOnly || !getUserCapabilities().canSetEmoji) return;
   const u = getCurrentUser();
   document.getElementById('myEmojiInput').value = (u && u.avatarEmoji) ? u.avatarEmoji : '';
   document.getElementById('myEmojiModalBg').style.display = 'flex';
@@ -1576,7 +2081,7 @@ async function submitMyEmoji() {
 }
 
 async function saveStudentMonth(notifyGroup) {
-  if (!getUserCapabilities().canManageSchedule) return;
+  if (state.isCacheReadOnly || !getUserCapabilities().canManageSchedule) return;
   if (state.inFlight) return;
   state.inFlight = true;
   state.activeWrites++;
@@ -1645,7 +2150,7 @@ async function saveStudentMonth(notifyGroup) {
 }
 
 function openSettingsModal() {
-  if (!getUserCapabilities().canManageSchedule) return;
+  if (state.isCacheReadOnly || !getUserCapabilities().canManageSchedule) return;
   const cfg = state.monthData.config;
   const sSel = document.getElementById('selStartHour');
   const eSel = document.getElementById('selEndHour');
@@ -1805,7 +2310,7 @@ async function copyExportText() {
 }
 
 function openImportModal() {
-  if (!getUserCapabilities().canManageSchedule) return;
+  if (state.isCacheReadOnly || !getUserCapabilities().canManageSchedule) return;
   document.getElementById('importTextarea').value = '';
   document.getElementById('importErrBox').style.display = 'none';
   document.getElementById('importWarnBox').style.display = 'none';
@@ -1935,6 +2440,7 @@ function renderMembersList(members) {
 }
 
 async function openMembersModal() {
+  if (state.isCacheReadOnly) return;
   const caps = getUserCapabilities();
   if (!caps.canManageMembers) return;
 
@@ -1990,7 +2496,7 @@ async function openMembersModal() {
 }
 
 async function syncGroupNameFromModal() {
-  if (!getUserCapabilities().canSyncGroupInfo || state.inFlight) return;
+  if (state.isCacheReadOnly || !getUserCapabilities().canSyncGroupInfo || state.inFlight) return;
   const syncBtn = document.getElementById('btnSyncGroupName');
   const origText = syncBtn ? syncBtn.textContent : '';
   state.inFlight = true;
@@ -2030,7 +2536,7 @@ async function syncGroupNameFromModal() {
 }
 
 async function saveGroupMembers() {
-  if (!getUserCapabilities().canManageMembers || state.membersLoading || state.membersSaving) return;
+  if (state.isCacheReadOnly || !getUserCapabilities().canManageMembers || state.membersLoading || state.membersSaving) return;
 
   const snapMap = {};
   (state.membersSnapshot || []).forEach(m => {
