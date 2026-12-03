@@ -535,6 +535,35 @@ function runSelfTests() {
           assert(dummyRow && dummyRow.status === 'left', '17. 虛擬學生替身應已標記為 left 不再作用');
           const activeStudentRestored = getGroupStudent(SANDBOX_SOLO_GID);
           assert(activeStudentRestored && activeStudentRestored.userId === SIM_ADMIN, '17. 還原後 getGroupStudent() 應回到操作者本人');
+
+          // 驗證 /test 工具列包含「⏱ 效能診斷 (?perf=1)」URI 按鈕，且不影響一般群組入口卡
+          const origLiffId = scriptProps.getProperty('LIFF_ID');
+          try {
+            scriptProps.setProperty('LIFF_ID', 'TEST_LIFF_ID');
+            const toolbarWithGroup = buildTestToolbarCard(SANDBOX_SOLO_GID, 'student');
+            const footerBtns = (toolbarWithGroup && toolbarWithGroup.contents && toolbarWithGroup.contents.footer && toolbarWithGroup.contents.footer.contents) || [];
+            const perfBtn = footerBtns.find(b => b && b.action && b.action.label === '⏱ 效能診斷 (?perf=1)');
+            assert(
+              perfBtn &&
+              perfBtn.action.type === 'uri' &&
+              perfBtn.action.uri === `https://liff.line.me/TEST_LIFF_ID?groupId=${encodeURIComponent(SANDBOX_SOLO_GID)}&perf=1`,
+              '17. /test 工具列應包含指向 ?groupId=...&perf=1 的效能診斷按鈕'
+            );
+
+            const toolbarNoGroup = buildTestToolbarCard('', 'student');
+            const noGroupBtns = (toolbarNoGroup && toolbarNoGroup.contents && toolbarNoGroup.contents.footer && toolbarNoGroup.contents.footer.contents) || [];
+            const perfBtnNoGroup = noGroupBtns.find(b => b && b.action && b.action.label === '⏱ 效能診斷 (?perf=1)');
+            assert(
+              perfBtnNoGroup && perfBtnNoGroup.action.uri === 'https://liff.line.me/TEST_LIFF_ID?perf=1',
+              '17. 無 groupId 時效能診斷按鈕應退回 https://liff.line.me/{LIFF_ID}?perf=1'
+            );
+
+            const normalPortalStr = JSON.stringify(buildGroupPortalCard(SANDBOX_GID));
+            assert(normalPortalStr.indexOf('perf=1') === -1, '17. 一般群組入口卡片不可出現 perf=1 診斷按鈕');
+          } finally {
+            if (origLiffId === null) scriptProps.deleteProperty('LIFF_ID');
+            else scriptProps.setProperty('LIFF_ID', origLiffId);
+          }
         });
       } finally {
         if (origAdminIds === null) scriptProps.deleteProperty('ADMIN_USER_IDS');

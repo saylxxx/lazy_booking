@@ -1497,12 +1497,20 @@ function getWebAppExecUrl() {
   return url.replace(/\/dev$/, '/exec');
 }
 
-function buildLiffCalendarUrl(groupId, openTab) {
+function buildLiffCalendarUrl(groupId, openTab, extraParams) {
   const liffId = getLiffId();
   if (!liffId) return '';
   const queryParts = [];
   if (groupId) queryParts.push(`groupId=${encodeURIComponent(groupId)}`);
   if (openTab) queryParts.push(`openTab=${encodeURIComponent(openTab)}`);
+  if (extraParams && typeof extraParams === 'object') {
+    Object.keys(extraParams).forEach(k => {
+      const val = extraParams[k];
+      if (val !== undefined && val !== null && val !== '') {
+        queryParts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(val))}`);
+      }
+    });
+  }
   if (queryParts.length > 0) {
     return `https://liff.line.me/${liffId}?${queryParts.join('&')}`;
   }

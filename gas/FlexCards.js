@@ -223,6 +223,10 @@ function buildTestToolbarCard(groupId, currentRole, statusNote) {
   const bodyText = statusNote || '可一鍵執行後端自動化沙盒測試，或快速切換帳號身分並自動清除快取。';
   const liffUrl = buildLiffCalendarUrl(groupId)
     || (getWebAppExecUrl() ? `${getWebAppExecUrl()}?groupId=${encodeURIComponent(groupId || '')}` : 'https://liff.line.me/');
+  const perfLiffUrl = buildLiffCalendarUrl(groupId, '', { perf: '1' })
+    || (getWebAppExecUrl()
+      ? `${getWebAppExecUrl()}?${groupId ? `groupId=${encodeURIComponent(groupId)}&` : ''}perf=1`
+      : 'https://liff.line.me/?perf=1');
 
   return {
     type: 'flex',
@@ -300,6 +304,16 @@ function buildTestToolbarCard(groupId, currentRole, statusNote) {
               type: 'uri',
               label: '📅 開啟排課月曆（LIFF）',
               uri: liffUrl
+            }
+          },
+          {
+            type: 'button',
+            style: 'secondary',
+            height: 'sm',
+            action: {
+              type: 'uri',
+              label: '⏱ 效能診斷 (?perf=1)',
+              uri: perfLiffUrl
             }
           }
         ]
