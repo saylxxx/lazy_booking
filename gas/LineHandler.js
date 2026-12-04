@@ -185,18 +185,22 @@ function handleTestPostback(groupId, event, replyFallbackId) {
 
   if (action === 'test_run_all') {
     const cache = CacheService.getScriptCache();
-    const runLockKey = `test_run_all_lock_${groupId}`;
+    const runLockKey = typeof SELF_TEST_LOCK_KEY !== 'undefined' ? SELF_TEST_LOCK_KEY : 'self_tests_running_lock';
+    const lockTtl = typeof SELF_TEST_LOCK_TTL_SEC !== 'undefined' ? SELF_TEST_LOCK_TTL_SEC : 90;
     if (cache.get(runLockKey)) {
       if (event.replyToken) {
-        replyMessages(event.replyToken, [{ type: 'text', text: '⏳ 沙盒全測已在執行中，請稍候自動推播結果（60 秒防重複觸發）。' }], fallbackTo);
+        replyMessages(event.replyToken, [{ type: 'text', text: '⏳ 沙盒全測已在執行中，請稍候自動推播結果（90 秒防重複觸發）。' }], fallbackTo);
       }
       return;
     }
-    cache.put(runLockKey, '1', 60);
+    cache.put(runLockKey, '1', lockTtl);
 
     // 立即回覆確認，避免 runSelfTests 超過 LINE replyToken 30 秒有效期限而無回應
     if (event.replyToken) {
-      replyMessages(event.replyToken, [{ type: 'text', text: '🧪 沙盒全測執行中，完成後將自動推播結果...' }], fallbackTo);
+      replyMessages(event.replyToken, [{
+        type: 'text',
+        text: '🧪 沙盒全測執行中，完成後將自動推播結果...\n💡 若逾時可改由「⏱ 效能診斷 (?perf=1)」進行分批自測。'
+      }], fallbackTo);
     }
 
     try {

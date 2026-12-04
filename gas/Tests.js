@@ -1,8 +1,45 @@
 // ==========================================
-// 13. 內建自動化驗證測試腳本（執行完畢自動清除所有測試資料，零 LINE 推播）
+// 13. 內建自動化驗證測試腳本（支援 { start, end } 分批與獨立 Suite 清場，零 LINE 推播）
 // ==========================================
-function runSelfTests() {
+const SELF_TEST_LOCK_KEY = 'self_tests_running_lock';
+const SELF_TEST_LOCK_TTL_SEC = 90;
+const SELF_TEST_TOTAL_COUNT = 37;
+const SELF_TEST_BATCHES = [
+  { id: 'batch_1', label: '核心排課、帳務與快取', start: 1, end: 12 },
+  { id: 'batch_2', label: '角色沙盒、RBAC 與備份', start: 13, end: 24 },
+  { id: 'batch_3', label: '跨群撞課與效能埋點', start: 25, end: 31 },
+  { id: 'batch_4', label: '臨時教練與管理者代排', start: 32, end: 37 }
+];
+
+function cleanupTestErrorLogs_(targetGroupIds) {
+  if (!Array.isArray(targetGroupIds) || targetGroupIds.length === 0) return;
+  const logSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.LOGS);
+  if (!logSheet) return;
+  const lData = logSheet.getDataRange().getValues();
+  for (let i = lData.length - 1; i >= 1; i--) {
+    if (targetGroupIds.includes(lData[i][1])) {
+      logSheet.deleteRow(i + 1);
+    }
+  }
+}
+
+function runSelfTests(options) {
   const startedAt = Date.now();
+  const opts = (options && typeof options === 'object') ? options : {};
+  const rawStart = Number(opts.start);
+  const rawEnd = Number(opts.end);
+  const startId = (isFinite(rawStart) && rawStart >= 1)
+    ? Math.min(SELF_TEST_TOTAL_COUNT, Math.floor(rawStart))
+    : 1;
+  const endId = (isFinite(rawEnd) && rawEnd >= 1)
+    ? Math.max(startId, Math.min(SELF_TEST_TOTAL_COUNT, Math.floor(rawEnd)))
+    : SELF_TEST_TOTAL_COUNT;
+  const isFullRun = (startId === 1 && endId === SELF_TEST_TOTAL_COUNT);
+
+  // 隔離請求層級快取，避免經 handleCalendarApiPost 呼叫時干擾 Test 28/31 驗證
+  if (typeof clearRequestCache === 'function') {
+    clearRequestCache();
+  }
   const TEST_GID = 'TEST_GROUP_SELF_CHECK';
   const TEST_GID_2 = 'TEST_GROUP_SELF_CHECK_B';
   const SANDBOX_GID = '__E2E_SANDBOX__';
@@ -52,18 +89,51 @@ function runSelfTests() {
   }
 
   function runCase(id, name, fn) {
+    if (id > endId) return;
+    const isPrereq = id < startId;
     const caseStart = Date.now();
     try {
       fn();
       const durationMs = Date.now() - caseStart;
-      results.push({ id: id, name: name, ok: true, error: '', durationMs: durationMs });
-      Logger.log(`✅ Test ${id} (${name}) PASS (${durationMs}ms)`);
+      if (!isPrereq) {
+        results.push({ id: id, name: name, ok: true, error: '', durationMs: durationMs });
+        const passLine = `✅ Test ${id} (${name}) PASS (${durationMs}ms)`;
+        Logger.log(passLine);
+        if (typeof console !== 'undefined' && typeof console.log === 'function') {
+          console.log(passLine);
+        }
+      }
     } catch (err) {
       const durationMs = Date.now() - caseStart;
       const errMsg = (err && err.message) ? err.message : String(err);
-      results.push({ id: id, name: name, ok: false, error: errMsg, durationMs: durationMs });
-      Logger.log(`❌ Test ${id} (${name}) FAILED (${durationMs}ms): ${errMsg}`);
+      if (!isPrereq) {
+        results.push({ id: id, name: name, ok: false, error: errMsg, durationMs: durationMs });
+        const failLine = `❌ Test ${id} (${name}) FAILED (${durationMs}ms): ${errMsg}`;
+        Logger.log(failLine);
+        if (typeof console !== 'undefined' && typeof console.log === 'function') {
+          console.log(failLine);
+        }
+      } else {
+        const preLine = `⚠️ Prereq Test ${id} (${name}) FAILED (${durationMs}ms): ${errMsg}`;
+        Logger.log(preLine);
+        if (typeof console !== 'undefined' && typeof console.log === 'function') {
+          console.log(preLine);
+        }
+      }
     }
+  }
+
+  function hasOverlap_(suiteStart, suiteEnd) {
+    return !(suiteEnd < startId || suiteStart > endId);
+  }
+
+  const touchedGroupIds = new Set();
+  function markAndCleanGroups_(groupIds) {
+    (groupIds || []).forEach(gid => {
+      if (!gid) return;
+      touchedGroupIds.add(gid);
+      cleanupGroupData(gid);
+    });
   }
 
   function snapshotMonthRows(gid, ym) {
@@ -76,27 +146,24 @@ function runSelfTests() {
   }
 
   initSheets();
-  cleanupGroupData(TEST_GID);
-  cleanupGroupData(TEST_GID_2);
-  cleanupGroupData(SANDBOX_GID);
-  cleanupGroupData(SANDBOX_SOLO_GID);
-  cleanupGroupData(SANDBOX_REG_GID);
-  cleanupGroupData(SANDBOX_CROSS_G1);
-  cleanupGroupData(SANDBOX_CROSS_G2);
-  cleanupGroupData(SANDBOX_TEMP_G1);
-  cleanupGroupData(SANDBOX_TEMP_G2);
-  clearUserPreferredGroup(MULTI_UID);
-  clearUserPreferredGroup(NO_GRP_UID);
 
   let b1 = null;
 
   try {
-    ensureDefaultCourses(TEST_GID);
-    upsertUser(TEST_GID, STU_ID, '測試學生', 'student', 'active', true, true);
-    upsertUser(TEST_GID, TR1_ID, '測試教練A', 'trainer', 'active', true, false);
-    upsertUser(TEST_GID, TR2_ID, '測試教練B', 'trainer', 'active', true, false);
-    apiSaveMyEmoji(TEST_GID, TR1_ID, '測試教練A', '🧚‍♀️', '2026-11');
-    apiSaveMyEmoji(TEST_GID, TR2_ID, '測試教練B', '🐯', '2026-11');
+    // ==========================================
+    // Suite 1（Test 1～12）：核心排課、帳務沖銷、多群組、局部寫入與月快取
+    // ==========================================
+    if (hasOverlap_(1, 12)) {
+      markAndCleanGroups_([TEST_GID, TEST_GID_2]);
+      clearUserPreferredGroup(MULTI_UID);
+      clearUserPreferredGroup(NO_GRP_UID);
+      try {
+        ensureDefaultCourses(TEST_GID);
+        upsertUser(TEST_GID, STU_ID, '測試學生', 'student', 'active', true, true);
+        upsertUser(TEST_GID, TR1_ID, '測試教練A', 'trainer', 'active', true, false);
+        upsertUser(TEST_GID, TR2_ID, '測試教練B', 'trainer', 'active', true, false);
+        apiSaveMyEmoji(TEST_GID, TR1_ID, '測試教練A', '🧚‍♀️', '2026-11');
+        apiSaveMyEmoji(TEST_GID, TR2_ID, '測試教練B', '🐯', '2026-11');
 
     // 測試 1：學生批量開放 2026-11-01 ~ 2026-11-05 時段
     runCase(1, '學生批量開放時段', () => {
@@ -331,11 +398,19 @@ function runSelfTests() {
       const q5 = apiGetMonthData(TEST_GID, STU_ID, '測試學生', '2026-12', false);
       assert(q5.slots['2026-12-15_14'].deductedTxId === '', '12. 沖銷後重新查詢 deductedTxId 應清空');
     });
+      } finally {
+        markAndCleanGroups_([TEST_GID, TEST_GID_2]);
+        clearUserPreferredGroup(MULTI_UID);
+        clearUserPreferredGroup(NO_GRP_UID);
+      }
+    }
 
     // ==========================================
-    // 獨立虛擬群組沙盒測試（Test 13～17：1 學生 + 2 教練）
+    // Suite 2（Test 13～17）：獨立虛擬群組沙盒測試（1 學生 + 2 教練）
     // ==========================================
-    try {
+    if (hasOverlap_(13, 17)) {
+      markAndCleanGroups_([SANDBOX_GID, SANDBOX_SOLO_GID]);
+      try {
       ensureDefaultCourses(SANDBOX_GID);
       upsertUser(SANDBOX_GID, SIM_STU, '沙盒學生', 'student', 'active', true, false);
       upsertUser(SANDBOX_GID, SIM_T1, '沙盒教練1', 'trainer', 'active', true, false);
@@ -580,15 +655,17 @@ function runSelfTests() {
         else scriptProps.setProperty('TEST_GROUP_ID', origTestGroupId);
         cleanupGroupData(SANDBOX_SOLO_GID);
       }
-    } finally {
-      cleanupGroupData(SANDBOX_GID);
-      cleanupGroupData(SANDBOX_SOLO_GID);
+      } finally {
+        markAndCleanGroups_([SANDBOX_GID, SANDBOX_SOLO_GID]);
+      }
     }
 
     // ==========================================
-    // Task 06 新增沙盒測試（Test 18～24：群組登記、靜默入列、RBAC、多對多與 Backup）
+    // Suite 3（Test 18～24）：群組登記、靜默入列、RBAC、多對多與 Backup
     // ==========================================
-    try {
+    if (hasOverlap_(18, 24)) {
+      markAndCleanGroups_([SANDBOX_REG_GID]);
+      try {
       // 測試 18：群組登記流程測試（首次登記成功為 pending + isGroupAdmin，重複登記擋下）
       runCase(18, '群組登記流程與重複擋下', () => {
         assert(isGroupRegistered(SANDBOX_REG_GID) === false, '18. 未登記群組應回傳 false');
@@ -799,14 +876,17 @@ function runSelfTests() {
         assert(sanitizeBackupFileName_('A/B\\C:D*E?F"G<H>I|J') === 'A_B_C_D_E_F_G_H_I_J', '24. sanitizeBackupFileName_ 應替換所有非法字元');
         assert(sanitizeBackupFileName_('   ') === 'sheet', '24. sanitizeBackupFileName_ 空白輸入應回退為 sheet');
       });
-    } finally {
-      cleanupGroupData(SANDBOX_REG_GID);
+      } finally {
+        markAndCleanGroups_([SANDBOX_REG_GID]);
+      }
     }
 
     // ==========================================
-    // Task 07 新增沙盒測試（Test 25～27：跨群組個人總課表、雙向嚴格防撞與 myBusySlots 快取防污染）
+    // Suite 4（Test 25～31）：跨群組個人總課表、雙向嚴格防撞與 Task 08 快取／perf
     // ==========================================
-    try {
+    if (hasOverlap_(25, 31)) {
+      markAndCleanGroups_([SANDBOX_CROSS_G1, SANDBOX_CROSS_G2]);
+      try {
       ensureDefaultCourses(SANDBOX_CROSS_G1);
       ensureDefaultCourses(SANDBOX_CROSS_G2);
       upsertUser(SANDBOX_CROSS_G1, CROSS_HYBRID_UID, '跨群混合者', 'student', 'active', true, true);
@@ -1161,15 +1241,17 @@ function runSelfTests() {
         );
         assert(isRequestCacheActive() === false && isRequestPerfEnabled() === false, '31. perf 請求結束後必須重置請求快取與埋點上下文');
       });
-    } finally {
-      cleanupGroupData(SANDBOX_CROSS_G1);
-      cleanupGroupData(SANDBOX_CROSS_G2);
+      } finally {
+        markAndCleanGroups_([SANDBOX_CROSS_G1, SANDBOX_CROSS_G2]);
+      }
     }
 
     // ==========================================
-    // Task 09 新增沙盒測試（Test 32～37：臨時教練管理、管理者代排／取消指派、綁定轉移與 LINE API 防呆）
+    // Suite 5（Test 32～37）：Task 09 臨時教練管理、管理者代排／取消指派、綁定轉移與 LINE API 防呆
     // ==========================================
-    try {
+    if (hasOverlap_(32, 37)) {
+      markAndCleanGroups_([SANDBOX_TEMP_G1, SANDBOX_TEMP_G2]);
+      try {
       ensureDefaultCourses(SANDBOX_TEMP_G1);
       ensureDefaultCourses(SANDBOX_TEMP_G2);
       upsertUser(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', 'student', 'active', true, true);
@@ -1405,40 +1487,24 @@ function runSelfTests() {
         const carouselJson = JSON.stringify(carousel37);
         assert(carouselJson.indexOf('undefined') === -1, '37. LINE 排課輪播卡片不可包含 undefined');
       });
-    } finally {
-      cleanupGroupData(SANDBOX_TEMP_G1);
-      cleanupGroupData(SANDBOX_TEMP_G2);
-    }
-  } finally {
-    cleanupGroupData(TEST_GID);
-    cleanupGroupData(TEST_GID_2);
-    cleanupGroupData(SANDBOX_GID);
-    cleanupGroupData(SANDBOX_SOLO_GID);
-    cleanupGroupData(SANDBOX_REG_GID);
-    cleanupGroupData(SANDBOX_CROSS_G1);
-    cleanupGroupData(SANDBOX_CROSS_G2);
-    cleanupGroupData(SANDBOX_TEMP_G1);
-    cleanupGroupData(SANDBOX_TEMP_G2);
-    clearUserPreferredGroup(MULTI_UID);
-    clearUserPreferredGroup(NO_GRP_UID);
-    const logSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.LOGS);
-    if (logSheet) {
-      const lData = logSheet.getDataRange().getValues();
-      const targetGroupIds = [TEST_GID, TEST_GID_2, SANDBOX_GID, SANDBOX_SOLO_GID, SANDBOX_REG_GID, SANDBOX_CROSS_G1, SANDBOX_CROSS_G2, SANDBOX_TEMP_G1, SANDBOX_TEMP_G2];
-      for (let i = lData.length - 1; i >= 1; i--) {
-        if (targetGroupIds.includes(lData[i][1])) {
-          logSheet.deleteRow(i + 1);
-        }
+      } finally {
+        markAndCleanGroups_([SANDBOX_TEMP_G1, SANDBOX_TEMP_G2]);
       }
     }
-    Logger.log('🧹 測試群組與沙盒資料已全部自動清除完畢。');
+  } finally {
+    cleanupTestErrorLogs_(Array.from(touchedGroupIds));
+    if (typeof clearRequestCache === 'function') {
+      clearRequestCache();
+    }
+    Logger.log('🧹 本次執行之測試沙盒資料已全部自動清除完畢。');
   }
 
   const total = results.length;
+  const expectedTotal = endId - startId + 1;
   const passed = results.filter(r => r.ok).length;
   const failedItems = results.filter(r => !r.ok);
   const failed = failedItems.length;
-  const ok = failed === 0 && total === 37;
+  const ok = failed === 0 && total === expectedTotal;
   const elapsedMs = Date.now() - startedAt;
   const elapsedSec = (elapsedMs / 1000).toFixed(1);
   const slowestTop3 = results
@@ -1449,27 +1515,36 @@ function runSelfTests() {
     .map(item => `Test ${item.id}（${item.name}，${item.durationMs}ms）`)
     .join('、');
 
+  const rangeTag = isFullRun ? '' : `（Test ${startId}～${endId}）`;
   const lines = [
-    '🧪 後端自動化測試報告',
+    `🧪 後端自動化測試報告${rangeTag}`,
     ok
       ? `✅ 結果：${passed}/${total} 全部通過（總耗時 ${elapsedSec}s）`
       : `❌ 結果：${passed}/${total} 通過，${failed} 項失敗（總耗時 ${elapsedSec}s）`
   ];
 
   if (ok) {
-    lines.push('• Test 1～10：核心排課、帳務沖銷與雙軌路由 PASS');
-    lines.push('• Test 11～12：局部範圍寫入與月度快取失效 PASS');
-    lines.push('• Test 13～15：多角色沙盒權限與搶課衝突 PASS');
-    lines.push('• Test 16～17：能力映射隔離、虛擬替身與雙鎖防呆 PASS');
-    lines.push('• Test 18～24：群組登記、靜默入列、RBAC 成員管理、防污染與 Backup PASS');
-    lines.push('• Test 25～27：跨群組個人總課表、雙向嚴格防撞與 myBusySlots 防污染 PASS');
-    lines.push('• Test 28～31：Task 08 Token exp、四重快取失效、寫入穿透與 perf 0 讀表 PASS');
-    lines.push('• Test 32～37：Task 09 臨時教練管理、管理者代排／取消指派、綁定轉移與 LINE 防呆 PASS');
+    if (isFullRun) {
+      lines.push('• Test 1～10：核心排課、帳務沖銷與雙軌路由 PASS');
+      lines.push('• Test 11～12：局部範圍寫入與月度快取失效 PASS');
+      lines.push('• Test 13～15：多角色沙盒權限與搶課衝突 PASS');
+      lines.push('• Test 16～17：能力映射隔離、虛擬替身與雙鎖防呆 PASS');
+      lines.push('• Test 18～24：群組登記、靜默入列、RBAC 成員管理、防污染與 Backup PASS');
+      lines.push('• Test 25～27：跨群組個人總課表、雙向嚴格防撞與 myBusySlots 防污染 PASS');
+      lines.push('• Test 28～31：Task 08 Token exp、四重快取失效、寫入穿透與 perf 0 讀表 PASS');
+      lines.push('• Test 32～37：Task 09 臨時教練管理、管理者代排／取消指派、綁定轉移與 LINE 防呆 PASS');
+    } else {
+      lines.push(`• 區間 Test ${startId}～${endId} 全數 PASS`);
+    }
     if (slowestText) {
       lines.push(`⏱️ 最慢前 3 項：${slowestText}`);
     }
     lines.push('🧹 測試資料已全數自動清除');
-    Logger.log(`🎉 ALL ${total} SELF-TESTS PASSED in ${elapsedMs}ms!`);
+    const okLog = `🎉 ALL ${total} SELF-TESTS (${startId}..${endId}) PASSED in ${elapsedMs}ms!`;
+    Logger.log(okLog);
+    if (typeof console !== 'undefined' && typeof console.log === 'function') {
+      console.log(okLog);
+    }
   } else {
     lines.push('失敗項目：');
     failedItems.forEach(item => {
@@ -1478,7 +1553,11 @@ function runSelfTests() {
     if (slowestText) {
       lines.push(`⏱️ 最慢前 3 項：${slowestText}`);
     }
-    Logger.log(`⚠️ SELF-TESTS COMPLETED WITH ${failed} FAILURE(S) in ${elapsedMs}ms.`);
+    const failLog = `⚠️ SELF-TESTS (${startId}..${endId}) COMPLETED WITH ${failed} FAILURE(S) in ${elapsedMs}ms.`;
+    Logger.log(failLog);
+    if (typeof console !== 'undefined' && typeof console.log === 'function') {
+      console.log(failLog);
+    }
   }
 
   const summaryText = lines.join('\n');
@@ -1489,8 +1568,50 @@ function runSelfTests() {
     passed: passed,
     failed: failed,
     total: total,
+    expectedTotal: expectedTotal,
+    totalAvailable: SELF_TEST_TOTAL_COUNT,
+    start: startId,
+    end: endId,
+    isFullRun: isFullRun,
     elapsedMs: elapsedMs,
+    results: results,
     slowestTop3: slowestTop3,
+    suites: SELF_TEST_BATCHES.slice(),
     summaryText: summaryText
   };
+}
+
+function apiRunSelfTestsBatch(groupId, userId, start, end) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
+  const user = requireActiveGroupMember(groupId, userId);
+  const auth = getUserCapabilitiesForGroup(groupId, user);
+  if (!auth.capabilities.canUseTestTools) {
+    return {
+      ok: false,
+      errorCode: 'FORBIDDEN',
+      message: '僅限系統管理員於測試群組執行後端自測'
+    };
+  }
+
+  const cache = CacheService.getScriptCache();
+  if (cache.get(SELF_TEST_LOCK_KEY)) {
+    return {
+      ok: false,
+      errorCode: 'TEST_BUSY',
+      message: '後端自測正在執行中，請稍候再試'
+    };
+  }
+
+  cache.put(SELF_TEST_LOCK_KEY, '1', SELF_TEST_LOCK_TTL_SEC);
+  try {
+    const opts = {};
+    if (start !== undefined && start !== null && start !== '') opts.start = Number(start);
+    if (end !== undefined && end !== null && end !== '') opts.end = Number(end);
+    return runSelfTests(opts);
+  } finally {
+    try { cache.remove(SELF_TEST_LOCK_KEY); } catch (e) {}
+  }
 }

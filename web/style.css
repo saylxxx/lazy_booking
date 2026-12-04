@@ -1661,3 +1661,146 @@ textarea.io-box {
   width: 100%;
   padding: 5px 6px;
 }
+
+/* ?perf=1 面板內「🧪 後端自測」分批執行區塊 */
+.perf-selftest-section {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed #CBD5E1;
+}
+
+.perf-selftest-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.perf-selftest-actions button {
+  flex: 1;
+  min-width: 140px;
+}
+
+.perf-selftest-status {
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #334155;
+  margin-bottom: 8px;
+}
+
+.perf-selftest-status.running {
+  background: #EFF6FF;
+  border-color: #93C5FD;
+  color: #1D4ED8;
+}
+
+.perf-selftest-status.pass {
+  background: #ECFDF5;
+  border-color: #6EE7B7;
+  color: #065F46;
+}
+
+.perf-selftest-status.error {
+  background: #FEF2F2;
+  border-color: #FCA5A5;
+  color: #991B1B;
+}
+
+.perf-selftest-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 200px;
+  overflow-y: auto;
+  margin-bottom: 6px;
+}
+
+.perf-st-batch {
+  background: #F8FAFC;
+  border: 1px solid #E2E8F0;
+  border-radius: 8px;
+  padding: 7px 9px;
+}
+
+.perf-st-batch-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #0F172A;
+}
+
+.perf-st-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.perf-st-badge.pending {
+  background: #E2E8F0;
+  color: #475569;
+}
+
+.perf-st-badge.running {
+  background: #DBEAFE;
+  color: #1D4ED8;
+}
+
+.perf-st-badge.pass {
+  background: #DCFCE7;
+  color: #166534;
+}
+
+.perf-st-badge.fail {
+  background: #FEE2E2;
+  color: #991B1B;
+}
+
+.perf-st-cases {
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px solid #E2E8F0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.perf-st-case {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: #334155;
+}
+
+.perf-st-case.fail {
+  color: #B91C1C;
+  font-weight: 700;
+}
+
+.perf-st-ms {
+  font-size: 10px;
+  color: #64748B;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  flex-shrink: 0;
+}
+
+.perf-st-err {
+  font-size: 11px;
+  color: #B91C1C;
+  background: #FEF2F2;
+  border-radius: 5px;
+  padding: 4px 6px;
+  margin-top: 3px;
+  word-break: break-word;
+}

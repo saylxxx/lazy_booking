@@ -1888,4 +1888,230 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await expect(page.locator('#viewOverview [data-slot-key="2026-12-10_10"]')).toContainText('🧚‍♀️');
     await expect(page.locator('#viewOverview [data-slot-key="2026-12-10_10"]')).not.toContainText('臨時');
   });
+
+  test('Case 21：?perf=1 後端自測權限隔離、4 批自動全跑、僅測最新批次與首屏統計零污染', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    const MOCK_TEST_ADMIN = {
+      userId: 'U_MOCK_TEST_SYSADMIN',
+      displayName: '測試群系統管理員',
+      role: 'student',
+      avatarEmoji: '',
+      isAdmin: true,
+      isGroupAdmin: true,
+      capabilities: buildCapabilities('student', true, true, true)
+    };
+
+    let activeUser = MOCK_TRAINER;
+    const batchReqs = [];
+    const bootPerf = {
+      coldStart: false,
+      serverTotalMs: 42,
+      authMs: 8,
+      sheetReads: [],
+      cacheHits: { liff_tok: 'HIT', users: 'HIT', ugrps: 'HIT', cal_month: 'HIT', busy: 'HIT' }
+    };
+
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        const body = wrapApiSuccess(createBaseMonthData({ currentUser: activeUser }));
+        if (req.perf === true) body._perf = bootPerf;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(body)
+        });
+        return;
+      }
+      if (req.action === 'apiRunSelfTestsBatch' || req.action === 'runSelfTestsBatch') {
+        batchReqs.push(req);
+        const start = Number(req.start);
+        const end = Number(req.end);
+        const items = [];
+        for (let id = start; id <= end; id++) {
+          items.push({ id, name: `模擬測試題_${id}`, ok: true, error: '', durationMs: id * 10 });
+        }
+        // 刻意夾帶干擾 _perf，驗證前端 skipPerfTrack 不會污染首屏統計
+        const body = wrapApiSuccess({
+          ok: true,
+          passed: items.length,
+          failed: 0,
+          total: items.length,
+          start,
+          end,
+          elapsedMs: 120,
+          results: items
+        });
+        body._perf = { coldStart: true, serverTotalMs: 9999, authMs: 999, sheetReads: [{ sheet: 'Schedules', rows: 999, ms: 888 }], cacheHits: { cal_month: 'MISS' } };
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(body)
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    // 1. 非測試群組系統管理員（canUseTestTools: false）：開啟 ?perf=1 面板不可見後端自測區塊
+    await page.goto('/index.html?perf=1');
+    await expect(page.locator('#loading')).toBeHidden();
+    await page.click('#perfFab');
+    await expect(page.locator('#perfModalBg')).toBeVisible();
+    await expect(page.locator('#perfSelfTestSection')).toBeHidden();
+
+    // 2. 測試群組系統管理員（canUseTestTools: true）：可見後端自測區塊並可一鍵分批全跑
+    activeUser = MOCK_TEST_ADMIN;
+    await page.goto('/index.html?perf=1');
+    await expect(page.locator('#loading')).toBeHidden();
+    await page.click('#perfFab');
+    await expect(page.locator('#perfSelfTestSection')).toBeVisible();
+
+    await page.click('#btnRunAllSelfTests');
+    await expect(page.locator('#perfSelfTestStatus')).toContainText('全部通過：37/37', { timeout: 5000 });
+
+    // 驗證依序呼叫 4 批且都不帶 perf: true
+    expect(batchReqs.map(r => [r.start, r.end])).toEqual([
+      [1, 12],
+      [13, 24],
+      [25, 31],
+      [32, 37]
+    ]);
+    batchReqs.forEach(r => expect(r.perf).toBeUndefined());
+
+    // 驗證首屏效能統計完全不受自測污染
+    await expect(page.locator('#perfSheetReads')).toContainText('0 次試算表讀取');
+    const mdReport = await page.locator('#perfReportTextarea').inputValue();
+    expect(mdReport).toContain('serverTotalMs：42 ms');
+    expect(mdReport).toContain('#### Backend Self-Tests');
+    expect(mdReport).toContain('通過題數：37/37');
+    expect(mdReport).toContain('最慢前 3 項：Test 37');
+    expect(mdReport).not.toContain('9999');
+    // 隱私邊界驗證
+    expect(mdReport).not.toContain(MOCK_GROUP_ID);
+    expect(mdReport).not.toContain(MOCK_GROUP_NAME);
+    expect(mdReport).not.toContain(MOCK_TEST_ADMIN.userId);
+    expect(mdReport).not.toContain(MOCK_TEST_ADMIN.displayName);
+    expect(mdReport).not.toContain('MOCK_ID_TOKEN_E2E');
+
+    // 3. 點擊「僅測最新批次 (32～37)」僅發送 Batch 4
+    batchReqs.length = 0;
+    await page.click('#btnRunLatestSelfTests');
+    await expect(page.locator('#perfSelfTestStatus')).toContainText('全部通過：6/6', { timeout: 5000 });
+    expect(batchReqs.map(r => [r.start, r.end])).toEqual([[32, 37]]);
+  });
+
+  test('Case 22：?perf=1 分批自測異常策略 — 單批錯誤繼續下一批；TEST_BUSY 立即中斷', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    const MOCK_TEST_ADMIN = {
+      userId: 'U_MOCK_TEST_SYSADMIN_22',
+      displayName: '測試管理員22',
+      role: 'student',
+      avatarEmoji: '',
+      isAdmin: true,
+      isGroupAdmin: true,
+      capabilities: buildCapabilities('student', true, true, true)
+    };
+
+    let mode = 'partial_error';
+    const calledBatches = [];
+
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(createBaseMonthData({ currentUser: MOCK_TEST_ADMIN })))
+        });
+        return;
+      }
+      if (req.action === 'apiRunSelfTestsBatch' || req.action === 'runSelfTestsBatch') {
+        calledBatches.push([req.start, req.end]);
+        if (mode === 'busy') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json; charset=utf-8',
+            body: JSON.stringify({
+              ok: false,
+              errorCode: 'TEST_BUSY',
+              message: '後端自測正在執行中，請稍候再試'
+            })
+          });
+          return;
+        }
+        // Scenario A: Batch 2 HTTP 500 異常，Batch 3 含 1 題失敗，其餘通過
+        if (req.start === 13) {
+          await route.fulfill({ status: 500, contentType: 'text/plain', body: 'Server Error' });
+          return;
+        }
+        if (req.start === 25) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json; charset=utf-8',
+            body: JSON.stringify(wrapApiSuccess({
+              ok: false,
+              passed: 1,
+              failed: 1,
+              total: 2,
+              start: 25,
+              end: 31,
+              elapsedMs: 80,
+              results: [
+                { id: 25, name: '跨群測試', ok: true, error: '', durationMs: 30 },
+                { id: 26, name: '撞課驗證', ok: false, error: '模擬斷言失敗', durationMs: 50 }
+              ]
+            }))
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess({
+            ok: true,
+            passed: 1,
+            failed: 0,
+            total: 1,
+            start: req.start,
+            end: req.end,
+            elapsedMs: 40,
+            results: [{ id: req.start, name: `批次起始_${req.start}`, ok: true, error: '', durationMs: 40 }]
+          }))
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    await page.goto('/index.html?perf=1');
+    await expect(page.locator('#loading')).toBeHidden();
+    await page.click('#perfFab');
+
+    // Scenario A：Batch 2 伺服器異常 -> 標記異常並繼續跑完 Batch 3 & Batch 4
+    await page.click('#btnRunAllSelfTests');
+    await expect(page.locator('#perfSelfTestStatus')).toContainText('1 題失敗，1 批異常', { timeout: 5000 });
+    expect(calledBatches).toEqual([[1, 12], [13, 24], [25, 31], [32, 37]]);
+    const mdPartial = await page.locator('#perfReportTextarea').inputValue();
+    expect(mdPartial).toContain('ERROR');
+    expect(mdPartial).toContain('Test 26 (撞課驗證): 模擬斷言失敗');
+
+    // Scenario B：Batch 1 回傳 TEST_BUSY -> 立即中斷不送後續批次
+    mode = 'busy';
+    calledBatches.length = 0;
+    await page.click('#btnRunAllSelfTests');
+    await expect(page.locator('#perfSelfTestStatus')).toContainText('已中斷：後端自測正在執行中', { timeout: 5000 });
+    expect(calledBatches).toEqual([[1, 12]]);
+    await expect(page.locator('#toastEl')).toContainText('後端自測正在執行中');
+  });
 });

@@ -14,7 +14,7 @@
 | `CalendarApi.js` | 月曆查詢、預約／改期／取消、學生批次異動、排課設定、教練符號、課表匯出／預檢匯入、復原、成員管理、臨時教練代排／綁定轉移與跨群總課表／雙向撞課檢核。 |
 | `FlexCards.js` | LINE Flex Message 單卡與 Carousel 建構器（入口、登記、群組選擇、1 對 1 主面板、排課輪播、扣課／堂數／明細卡片）。 |
 | `SheetRepo.js` | Google Sheets 讀寫、Schedules 局部寫入引擎、跨群排課／撞課查詢、LINE API 呼叫、權限能力矩陣、`CacheService` 管理與日期工具。 |
-| `Tests.js` | 內建沙盒自測腳本（`runSelfTests`），零 LINE 推播並於結束後自動清場。 |
+| `Tests.js` | 內建沙盒自測（`runSelfTests` 支援 `{start, end}` 分批與獨立清場、`apiRunSelfTestsBatch`），零 LINE 推播並自動清場。 |
 | `Backup.js` | `runWeeklyBackup()` 定期匯出全試算表 CSV/JSON 打包 ZIP 並經 `MailApp` 寄送。 |
 
 ### 前端 `web/`（GitHub Pages 靜態 LIFF 單頁）
@@ -67,6 +67,7 @@
 | `adminAssignSlot` (`apiAdminAssignSlot`) | 寫入 | `date`/`dateStr`, `hour`, `targetCoachId`（空值轉取消） | `canManageMembers` | `apiAdminAssignSlot` |
 | `adminUnassignSlot` (`apiAdminUnassignSlot`) | 寫入 | `date`/`dateStr`, `hour` | `canManageMembers` | `apiAdminUnassignSlot` |
 | `bindTempCoach` (`apiBindTempCoach`) | 寫入 | `tempCoachId`, `realCoachId`, `currentMonthStr?` | `canManageMembers` | `apiBindTempCoach` |
+| `runSelfTestsBatch` (`apiRunSelfTestsBatch`) | 診斷 | `start?`, `end?` | `canUseTestTools` | `apiRunSelfTestsBatch` |
 
 ---
 
@@ -104,7 +105,7 @@
 | `active_grp_{userId}` | `21600s` | 切換或指定群組覆寫、`clearUserPreferredGroup()` |
 | `pb_lock_{userId}_{hash16}` | `3s` | 自然過期；1 對 1 Postback 防連點 |
 | `add_course_{groupId}_{userId}` | `300s` | 送出專項名稱或取消時 `remove` |
-| `cal_sess_{uuid}` / `test_run_all_lock_{groupId}` | `21600s` / `60s` | 舊版月曆連結備援 / `/test` 全測防重（結束 `finally` 移除） |
+| `cal_sess_{uuid}` / `self_tests_running_lock` | `21600s` / `90s` | 舊版月曆連結備援 / 後端自測互斥鎖（`/test` 與 `runSelfTestsBatch` 共用，結束 `finally` 移除） |
 
 - **請求層級快取（`_REQ_CACHE`）**：於 `doGet`/`doPost`（及直呼 `handleCalendarApiPost`）入口 `resetRequestCache()`、`finally` 強制 `clearRequestCache()`，涵蓋單次請求內 `Users`、群組解析、群名、設定與週覆寫。
 - **前端快取**：記憶體 `state.monthCache[yyyy-MM]`；`localStorage['lazy_booking_cache_v1_{groupId}_{yyyy-MM}']`（`schemaVersion: 1`、24h TTL、LRU 上限 6 筆、僅供唯讀秒開，不含 `idToken`）；`localStorage['lazy_booking_last_group']`；`localStorage['lazy_booking_perf']`。

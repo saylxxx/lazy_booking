@@ -338,6 +338,15 @@ function handleCalendarApiPost(payload) {
           payload.currentMonthStr || payload.monthStr
         );
         break;
+      case 'runSelfTestsBatch':
+      case 'apiRunSelfTestsBatch':
+        data = apiRunSelfTestsBatch(
+          resolvedGroupId,
+          verifiedUserId,
+          payload.start,
+          payload.end
+        );
+        break;
       default:
         throw new Error('未知的月曆操作：' + action);
     }

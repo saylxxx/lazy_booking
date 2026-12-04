@@ -4,6 +4,13 @@ const PERSISTENT_CACHE_SCHEMA_VERSION = 1;
 const PERSISTENT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const PERSISTENT_CACHE_MAX_ENTRIES = 6;
 const PERF_STORAGE_KEY = 'lazy_booking_perf';
+const SELF_TEST_TIMEOUT_MS = 90000;
+const SELF_TEST_BATCHES = [
+  { id: 'batch_1', label: '核心排課、帳務與快取', start: 1, end: 12 },
+  { id: 'batch_2', label: '角色沙盒、RBAC 與備份', start: 13, end: 24 },
+  { id: 'batch_3', label: '跨群撞課與效能埋點', start: 25, end: 31 },
+  { id: 'batch_4', label: '臨時教練與管理者代排', start: 32, end: 37 }
+];
 
 const state = {
   idToken: '',
@@ -59,6 +66,18 @@ const state = {
     totalInteractiveMs: null,
     lastServerPerf: null,
     cacheHitOnBoot: false
+  },
+  selfTest: {
+    running: false,
+    mode: '',
+    totalBatches: 0,
+    completedBatches: 0,
+    currentBatchLabel: '',
+    startedAt: 0,
+    totalElapsedMs: 0,
+    abortedReason: '',
+    batches: [],
+    results: []
   }
 };
 
@@ -385,6 +404,17 @@ function formatPerfDuration(ms) {
   return n >= 1000 ? `${(n / 1000).toFixed(2)}s` : `${n}ms`;
 }
 
+function sanitizePerfText(raw) {
+  let out = String(raw === undefined || raw === null ? '' : raw);
+  const secrets = [state.idToken, state.groupId, state.groupName, state.userId, state.displayName];
+  secrets.forEach(sec => {
+    if (sec && String(sec).trim().length >= 2) {
+      out = out.split(String(sec)).join('[REDACTED]');
+    }
+  });
+  return out;
+}
+
 function buildPerfMarkdownReport() {
   const p = state.perf || {};
   const srv = p.lastServerPerf || null;
@@ -423,6 +453,57 @@ function buildPerfMarkdownReport() {
       lines.push(`- ${r.sheet}: ${r.rows} rows (${r.ms} ms)`);
     });
   }
+
+  const st = state.selfTest;
+  if (st && (st.batches.length > 0 || st.abortedReason)) {
+    const allResults = Array.isArray(st.results) ? st.results : [];
+    const passedCnt = allResults.filter(r => r.ok).length;
+    const failedItems = allResults.filter(r => !r.ok);
+    const errorBatches = (st.batches || []).filter(b => b.status === 'error');
+    const modeLabel = st.mode === 'latest' ? '僅測最新批次 (32～37)' : '一鍵分批全跑 (1～37)';
+
+    lines.push('');
+    lines.push('#### Backend Self-Tests');
+    lines.push(`- 模式：${modeLabel}`);
+    lines.push(`- 狀態：${st.running ? '執行中' : (st.abortedReason ? '已中斷' : (failedItems.length === 0 && errorBatches.length === 0 ? 'ALL PASS' : '含失敗或逾時'))}`);
+    lines.push(`- 通過題數：${passedCnt}/${allResults.length}（失敗題數：${failedItems.length}，異常批次：${errorBatches.length}）`);
+    if (st.totalElapsedMs > 0) {
+      lines.push(`- 總耗時：${st.totalElapsedMs} ms`);
+    }
+    if (st.abortedReason) {
+      lines.push(`- 中斷原因：${sanitizePerfText(st.abortedReason)}`);
+    }
+
+    (st.batches || []).forEach((b, idx) => {
+      const tag = b.status === 'pass'
+        ? `PASS (${b.passed}/${b.total}, ${b.elapsedMs} ms)`
+        : (b.status === 'fail'
+          ? `FAIL (${b.passed}/${b.total}, ${b.elapsedMs} ms)`
+          : (b.status === 'error'
+            ? `ERROR (${sanitizePerfText(b.errorMessage || '請求失敗')})`
+            : b.status.toUpperCase()));
+      lines.push(`- Batch ${idx + 1} (Test ${b.start}～${b.end} ${b.label}): ${tag}`);
+    });
+
+    const slowestTop3 = allResults
+      .slice()
+      .sort((a, b) => (Number(b.durationMs) || 0) - (Number(a.durationMs) || 0))
+      .slice(0, 3);
+    if (slowestTop3.length > 0) {
+      const slowStr = slowestTop3
+        .map(it => `Test ${it.id} (${sanitizePerfText(it.name)}, ${Number(it.durationMs) || 0} ms)`)
+        .join('、');
+      lines.push(`- 最慢前 3 項：${slowStr}`);
+    }
+
+    if (failedItems.length > 0) {
+      lines.push('- 失敗明細：');
+      failedItems.forEach(it => {
+        lines.push(`  - Test ${it.id} (${sanitizePerfText(it.name)}): ${sanitizePerfText(it.error || '失敗')}`);
+      });
+    }
+  }
+
   return lines.join('\n');
 }
 
@@ -450,6 +531,15 @@ function ensurePerfUiMounted() {
         <div id="perfCacheChips" class="perf-chips"></div>
         <div class="perf-section-title">試算表讀取清單</div>
         <div id="perfSheetReads" class="perf-reads-list"></div>
+        <div id="perfSelfTestSection" class="perf-selftest-section" style="display:none;">
+          <div class="perf-section-title">🧪 後端自測（測試群組系統管理員限定）</div>
+          <div class="perf-selftest-actions">
+            <button id="btnRunAllSelfTests" class="btn-sm teal" type="button" onclick="runSelfTestsFromPerf('all')">🚀 一鍵分批全跑 (1～37)</button>
+            <button id="btnRunLatestSelfTests" class="btn-sm accent" type="button" onclick="runSelfTestsFromPerf('latest')">⚡ 僅測最新批次 (32～37)</button>
+          </div>
+          <div id="perfSelfTestStatus" class="perf-selftest-status">尚未執行後端自測</div>
+          <div id="perfSelfTestList" class="perf-selftest-list"></div>
+        </div>
         <div class="perf-section-title">Markdown 報告（不含個資）</div>
         <textarea id="perfReportTextarea" class="perf-report-box" readonly></textarea>
         <div class="modal-actions modal-actions-top">
@@ -459,6 +549,184 @@ function ensurePerfUiMounted() {
       </div>
     `;
     document.body.appendChild(modalBg);
+  }
+}
+
+function renderPerfSelfTestSection() {
+  const sec = document.getElementById('perfSelfTestSection');
+  if (!sec) return;
+  const canUse = Boolean(getUserCapabilities().canUseTestTools);
+  if (!canUse) {
+    sec.style.display = 'none';
+    return;
+  }
+  sec.style.display = 'block';
+
+  const st = state.selfTest || {};
+  const btnAll = document.getElementById('btnRunAllSelfTests');
+  const btnLatest = document.getElementById('btnRunLatestSelfTests');
+  const statusEl = document.getElementById('perfSelfTestStatus');
+  const listEl = document.getElementById('perfSelfTestList');
+
+  const disabled = Boolean(st.running || state.isCacheReadOnly);
+  if (btnAll) btnAll.disabled = disabled;
+  if (btnLatest) btnLatest.disabled = disabled;
+
+  const allResults = Array.isArray(st.results) ? st.results : [];
+  const passedCnt = allResults.filter(r => r.ok).length;
+  const failedCnt = allResults.filter(r => !r.ok).length;
+  const errorBatches = (st.batches || []).filter(b => b.status === 'error');
+
+  if (statusEl) {
+    if (st.running) {
+      statusEl.className = 'perf-selftest-status running';
+      statusEl.textContent = `⏳ 執行中：${st.currentBatchLabel || '準備中...'}（已完成 ${st.completedBatches}/${st.totalBatches} 批）`;
+    } else if (st.abortedReason) {
+      statusEl.className = 'perf-selftest-status error';
+      statusEl.textContent = `⛔ 已中斷：${st.abortedReason}`;
+    } else if ((st.batches || []).length === 0) {
+      statusEl.className = 'perf-selftest-status';
+      statusEl.textContent = '點擊上方按鈕開始分批自測（不影響首屏效能數據）';
+    } else if (failedCnt === 0 && errorBatches.length === 0) {
+      statusEl.className = 'perf-selftest-status pass';
+      statusEl.textContent = `✅ 全部通過：${passedCnt}/${allResults.length}（總耗時 ${formatPerfDuration(st.totalElapsedMs)}）`;
+    } else {
+      statusEl.className = 'perf-selftest-status error';
+      statusEl.textContent = `❌ 完成：${passedCnt}/${allResults.length} 通過，${failedCnt} 題失敗，${errorBatches.length} 批異常（總耗時 ${formatPerfDuration(st.totalElapsedMs)}）`;
+    }
+  }
+
+  if (listEl) {
+    if (!st.batches || st.batches.length === 0) {
+      listEl.innerHTML = '';
+      return;
+    }
+    listEl.innerHTML = st.batches.map((b, idx) => {
+      let badgeCls = 'pending';
+      let badgeTxt = '等待中';
+      if (b.status === 'running') { badgeCls = 'running'; badgeTxt = '執行中...'; }
+      else if (b.status === 'pass') { badgeCls = 'pass'; badgeTxt = `✅ ${b.passed}/${b.total} (${formatPerfDuration(b.elapsedMs)})`; }
+      else if (b.status === 'fail') { badgeCls = 'fail'; badgeTxt = `❌ ${b.passed}/${b.total} (${formatPerfDuration(b.elapsedMs)})`; }
+      else if (b.status === 'error') { badgeCls = 'fail'; badgeTxt = '❌ 批次異常'; }
+
+      const itemsHtml = Array.isArray(b.results) && b.results.length > 0
+        ? `<div class="perf-st-cases">${b.results.map(r => (
+          `<div class="perf-st-case ${r.ok ? 'ok' : 'fail'}">
+            <span>${r.ok ? '✅' : '❌'} Test ${Number(r.id)}：${escapeHtml(r.name)}</span>
+            <span class="perf-st-ms">${Number(r.durationMs) || 0}ms</span>
+          </div>${!r.ok && r.error ? `<div class="perf-st-err">${escapeHtml(r.error)}</div>` : ''}`
+        )).join('')}</div>`
+        : (b.status === 'error' && b.errorMessage
+          ? `<div class="perf-st-err">${escapeHtml(b.errorMessage)}</div>`
+          : '');
+
+      return `
+        <div class="perf-st-batch" data-batch-id="${escapeHtml(b.id)}">
+          <div class="perf-st-batch-head">
+            <span>Batch ${idx + 1}｜Test ${b.start}～${b.end}（${escapeHtml(b.label)}）</span>
+            <span class="perf-st-badge ${badgeCls}">${escapeHtml(badgeTxt)}</span>
+          </div>
+          ${itemsHtml}
+        </div>
+      `;
+    }).join('');
+  }
+}
+
+async function runSelfTestsFromPerf(mode) {
+  if (!getUserCapabilities().canUseTestTools || state.isCacheReadOnly) return;
+  if (state.selfTest.running) return;
+
+  const targetBatches = mode === 'latest'
+    ? [SELF_TEST_BATCHES[SELF_TEST_BATCHES.length - 1]]
+    : SELF_TEST_BATCHES.slice();
+
+  state.selfTest = {
+    running: true,
+    mode: mode === 'latest' ? 'latest' : 'all',
+    totalBatches: targetBatches.length,
+    completedBatches: 0,
+    currentBatchLabel: '',
+    startedAt: performance.now(),
+    totalElapsedMs: 0,
+    abortedReason: '',
+    batches: targetBatches.map(b => ({
+      id: b.id,
+      label: b.label,
+      start: b.start,
+      end: b.end,
+      status: 'pending',
+      passed: 0,
+      failed: 0,
+      total: 0,
+      elapsedMs: 0,
+      errorMessage: '',
+      results: []
+    })),
+    results: []
+  };
+  renderPerfModalContent();
+
+  try {
+    for (let i = 0; i < state.selfTest.batches.length; i++) {
+      const b = state.selfTest.batches[i];
+      b.status = 'running';
+      state.selfTest.currentBatchLabel = `第 ${i + 1}/${state.selfTest.batches.length} 批（Test ${b.start}～${b.end}）`;
+      renderPerfModalContent();
+
+      try {
+        const res = await callGasApi('apiRunSelfTestsBatch', {
+          start: b.start,
+          end: b.end
+        }, false, {
+          skipPerfTrack: true,
+          timeoutMs: SELF_TEST_TIMEOUT_MS
+        });
+
+        if (!res || res.needSelectGroup) {
+          b.status = 'error';
+          b.errorMessage = '未取得測試結果';
+          state.selfTest.completedBatches++;
+          renderPerfModalContent();
+          continue;
+        }
+
+        const items = Array.isArray(res.results) ? res.results : [];
+        b.results = items;
+        b.passed = Number(res.passed) || items.filter(x => x && x.ok).length;
+        b.failed = Number(res.failed) || items.filter(x => x && !x.ok).length;
+        b.total = Number(res.total) || items.length;
+        b.elapsedMs = Number(res.elapsedMs) || 0;
+        b.status = (res.ok && b.failed === 0) ? 'pass' : 'fail';
+        items.forEach(it => state.selfTest.results.push(it));
+        state.selfTest.completedBatches++;
+        renderPerfModalContent();
+      } catch (err) {
+        if (err && err.message === 'AUTH_REDIRECT') return;
+        const code = (err && err.errorCode) ? err.errorCode : '';
+        const msg = (err && err.message === 'TIMEOUT')
+          ? '請求逾時（超過 90 秒）'
+          : ((err && err.message) ? err.message : '網路或伺服器錯誤');
+
+        b.status = 'error';
+        b.errorMessage = msg;
+
+        if (code === 'FORBIDDEN' || code === 'TEST_BUSY') {
+          state.selfTest.abortedReason = msg;
+          showToast('❌ ' + msg, 'error', 4500);
+          renderPerfModalContent();
+          break;
+        }
+
+        // TIMEOUT 或網路錯誤：標記該批失敗並繼續跑下一批
+        state.selfTest.completedBatches++;
+        renderPerfModalContent();
+      }
+    }
+  } finally {
+    state.selfTest.running = false;
+    state.selfTest.totalElapsedMs = Math.round(performance.now() - state.selfTest.startedAt);
+    renderPerfModalContent();
   }
 }
 
@@ -526,6 +794,8 @@ function renderPerfModalContent() {
       )).join('');
     }
   }
+
+  renderPerfSelfTestSection();
 
   const ta = document.getElementById('perfReportTextarea');
   if (ta) {
@@ -757,7 +1027,11 @@ async function callGasApi(action, payload = {}, isWrite = false, apiOptions = {}
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20000);
+  const timeoutMs = (apiOptions && typeof apiOptions.timeoutMs === 'number' && apiOptions.timeoutMs > 0)
+    ? apiOptions.timeoutMs
+    : 20000;
+  const skipPerfTrack = Boolean(apiOptions && apiOptions.skipPerfTrack === true);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   const reqId = isWrite ? genReqId() : '';
   const bodyObj = {
     action,
@@ -766,7 +1040,7 @@ async function callGasApi(action, payload = {}, isWrite = false, apiOptions = {}
     reqId,
     ...payload
   };
-  if (state.perfEnabled) {
+  if (state.perfEnabled && !skipPerfTrack) {
     bodyObj.perf = true;
   }
 
@@ -786,7 +1060,7 @@ async function callGasApi(action, payload = {}, isWrite = false, apiOptions = {}
     const json = await res.json();
     const apiClientMs = Math.round(performance.now() - t0);
 
-    if (state.perfEnabled) {
+    if (state.perfEnabled && !skipPerfTrack) {
       const serverPerf = (json && json._perf && typeof json._perf === 'object') ? json._perf : null;
       if (apiOptions && apiOptions.trackBootPerf) {
         state.perf.apiClientMs = apiClientMs;
