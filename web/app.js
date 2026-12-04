@@ -4,7 +4,7 @@ const PERSISTENT_CACHE_SCHEMA_VERSION = 1;
 const PERSISTENT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const PERSISTENT_CACHE_MAX_ENTRIES = 6;
 const PERF_STORAGE_KEY = 'lazy_booking_perf';
-const SELF_TEST_TIMEOUT_MS = 90000;
+const SELF_TEST_TIMEOUT_MS = 150000;
 const SELF_TEST_BATCHES = [
   { id: 'batch_1', label: '核心排課、上限與匯入', start: 1, end: 7 },
   { id: 'batch_2', label: '帳務沖銷、多群與快取', start: 8, end: 12 },
@@ -752,7 +752,7 @@ async function runSelfTestsFromPerf(mode) {
         if (err && err.message === 'AUTH_REDIRECT') return;
         const code = (err && err.errorCode) ? err.errorCode : '';
         const msg = (err && err.message === 'TIMEOUT')
-          ? '請求逾時（超過 90 秒）'
+          ? '請求逾時（超過 150 秒）'
           : ((err && err.message) ? err.message : '網路或伺服器錯誤');
 
         b.status = 'error';

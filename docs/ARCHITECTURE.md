@@ -67,7 +67,7 @@
 | `adminAssignSlot` (`apiAdminAssignSlot`) | 寫入 | `date`/`dateStr`, `hour`, `targetCoachId`（空值轉取消） | `canManageMembers` | `apiAdminAssignSlot` |
 | `adminUnassignSlot` (`apiAdminUnassignSlot`) | 寫入 | `date`/`dateStr`, `hour` | `canManageMembers` | `apiAdminUnassignSlot` |
 | `bindTempCoach` (`apiBindTempCoach`) | 寫入 | `tempCoachId`, `realCoachId`, `currentMonthStr?` | `canManageMembers` | `apiBindTempCoach` |
-| `runSelfTestsBatch` (`apiRunSelfTestsBatch`) | 診斷 | `start?`, `end?`, `softTimeoutMs?`（預設 45s） | `canUseTestTools`（拒回脫敏 `authDebug`） | `apiRunSelfTestsBatch` |
+| `runSelfTestsBatch` (`apiRunSelfTestsBatch`) | 診斷 | `start?`, `end?`, `softTimeoutMs?`（預設 90s） | `canUseTestTools`（拒回脫敏 `authDebug`） | `apiRunSelfTestsBatch` |
 
 ---
 
@@ -105,7 +105,7 @@
 | `active_grp_{userId}` | `21600s` | 切換或指定群組覆寫、`clearUserPreferredGroup()` |
 | `pb_lock_{userId}_{hash16}` | `3s` | 自然過期；1 對 1 Postback 防連點 |
 | `add_course_{groupId}_{userId}` | `300s` | 送出專項名稱或取消時 `remove` |
-| `cal_sess_{uuid}` / `self_tests_running_lock` | `21600s` / `90s` | 舊版月曆連結備援 / 後端自測互斥鎖（`/test` 與 `runSelfTestsBatch` 共用，結束 `finally` 移除） |
+| `cal_sess_{uuid}` / `self_tests_running_lock` | `21600s` / `150s` | 舊版月曆連結備援 / 後端自測互斥鎖（`/test` 與 `runSelfTestsBatch` 共用，結束 `finally` 移除） |
 
 - **請求層級快取（`_REQ_CACHE`）**：於 `doGet`/`doPost`（及直呼 `handleCalendarApiPost`）入口 `resetRequestCache()`、`finally` 強制 `clearRequestCache()`，涵蓋單次請求內 `Users`、群組解析、群名、設定與週覆寫。
 - **前端快取**：記憶體 `state.monthCache[yyyy-MM]`；`localStorage['lazy_booking_cache_v1_{groupId}_{yyyy-MM}']`（`schemaVersion: 1`、24h TTL、LRU 上限 6 筆、僅供唯讀秒開，不含 `idToken`）；`localStorage['lazy_booking_last_group']`；`localStorage['lazy_booking_perf']`。

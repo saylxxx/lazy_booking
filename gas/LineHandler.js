@@ -186,10 +186,10 @@ function handleTestPostback(groupId, event, replyFallbackId) {
   if (action === 'test_run_all') {
     const cache = CacheService.getScriptCache();
     const runLockKey = typeof SELF_TEST_LOCK_KEY !== 'undefined' ? SELF_TEST_LOCK_KEY : 'self_tests_running_lock';
-    const lockTtl = typeof SELF_TEST_LOCK_TTL_SEC !== 'undefined' ? SELF_TEST_LOCK_TTL_SEC : 90;
+    const lockTtl = typeof SELF_TEST_LOCK_TTL_SEC !== 'undefined' ? SELF_TEST_LOCK_TTL_SEC : 150;
     if (cache.get(runLockKey)) {
       if (event.replyToken) {
-        replyMessages(event.replyToken, [{ type: 'text', text: '⏳ 沙盒全測已在執行中，請稍候自動推播結果（90 秒防重複觸發）。' }], fallbackTo);
+        replyMessages(event.replyToken, [{ type: 'text', text: '⏳ 沙盒全測已在執行中，請稍候自動推播結果（150 秒防重複觸發）。' }], fallbackTo);
       }
       return;
     }

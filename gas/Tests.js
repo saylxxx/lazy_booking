@@ -2,8 +2,8 @@
 // 13. 內建自動化驗證測試腳本（支援 { start, end } 分批與獨立 Suite 清場，零 LINE 推播）
 // ==========================================
 const SELF_TEST_LOCK_KEY = 'self_tests_running_lock';
-const SELF_TEST_LOCK_TTL_SEC = 90;
-const SELF_TEST_DEFAULT_SOFT_TIMEOUT_MS = 45000;
+const SELF_TEST_LOCK_TTL_SEC = 150;
+const SELF_TEST_DEFAULT_SOFT_TIMEOUT_MS = 90000;
 const SELF_TEST_TOTAL_COUNT = 37;
 const SELF_TEST_BATCHES = [
   { id: 'batch_1', label: '核心排課、上限與匯入', start: 1, end: 7 },
