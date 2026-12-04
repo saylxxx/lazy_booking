@@ -1960,7 +1960,7 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await expect(page.locator('#viewOverview [data-slot-key="2027-01-12_10"]')).not.toContainText('臨時');
   });
 
-  test('Case 21：?perf=1 後端自測權限隔離、6 批自動全跑、僅測最新批次與首屏統計零污染', async ({ page }) => {
+  test('Case 21：?perf=1 後端自測權限隔離、7 批自動全跑、僅測最新批次與首屏統計零污染', async ({ page }) => {
     await setupMockLiffAndConfig(page);
 
     const MOCK_TEST_ADMIN = {
@@ -2050,14 +2050,15 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await page.click('#btnRunAllSelfTests');
     await expect(page.locator('#perfSelfTestStatus')).toContainText('全部通過：37/37', { timeout: 5000 });
 
-    // 驗證依序呼叫 6 批且都不帶 perf: true
+    // 驗證依序呼叫 7 批且都不帶 perf: true
     expect(batchReqs.map(r => [r.start, r.end])).toEqual([
       [1, 7],
       [8, 12],
       [13, 17],
       [18, 24],
       [25, 31],
-      [32, 37]
+      [32, 35],
+      [36, 37]
     ]);
     batchReqs.forEach(r => expect(r.perf).toBeUndefined());
 
@@ -2077,11 +2078,14 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     expect(mdReport).not.toContain(MOCK_TEST_ADMIN.displayName);
     expect(mdReport).not.toContain('MOCK_ID_TOKEN_E2E');
 
-    // 3. 點擊「僅測最新批次 (32～37)」僅發送 Batch 6
+    // 3. 點擊「僅測最新批次 (32～37)」依序發送 Batch 6 與 Batch 7
     batchReqs.length = 0;
     await page.click('#btnRunLatestSelfTests');
     await expect(page.locator('#perfSelfTestStatus')).toContainText('全部通過：6/6', { timeout: 5000 });
-    expect(batchReqs.map(r => [r.start, r.end])).toEqual([[32, 37]]);
+    expect(batchReqs.map(r => [r.start, r.end])).toEqual([
+      [32, 35],
+      [36, 37]
+    ]);
   });
 
   test('Case 22：?perf=1 分批自測異常策略 — partial 軟時限中止、單批錯誤繼續下一批；FORBIDDEN (authDebug) 與 TEST_BUSY 立即中斷', async ({ page }) => {
@@ -2230,7 +2234,7 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     // Scenario A：Batch 1 partial 軟時限中止 + Batch 2 HTTP 500 -> 皆記錄並繼續跑完其餘批次
     await page.click('#btnRunAllSelfTests');
     await expect(page.locator('#perfSelfTestStatus')).toContainText('1 題失敗，2 批異常', { timeout: 5000 });
-    expect(calledBatches).toEqual([[1, 7], [8, 12], [13, 17], [18, 24], [25, 31], [32, 37]]);
+    expect(calledBatches).toEqual([[1, 7], [8, 12], [13, 17], [18, 24], [25, 31], [32, 35], [36, 37]]);
     const mdPartial = await page.locator('#perfReportTextarea').inputValue();
     expect(mdPartial).toContain('軟時限中止於 Test 4');
     expect(mdPartial).toContain('preCleanupMs=420 ms, postCleanupMs=380 ms');

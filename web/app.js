@@ -11,7 +11,8 @@ const SELF_TEST_BATCHES = [
   { id: 'batch_3', label: '角色沙盒與虛擬替身', start: 13, end: 17 },
   { id: 'batch_4', label: '群組登記、RBAC 與備份', start: 18, end: 24 },
   { id: 'batch_5', label: '跨群撞課與效能埋點', start: 25, end: 31 },
-  { id: 'batch_6', label: '臨時教練與管理者代排', start: 32, end: 37 }
+  { id: 'batch_6', label: '臨時教練與管理者代排', start: 32, end: 35 },
+  { id: 'batch_7', label: '按月綁定轉移與 LINE 防呆', start: 36, end: 37 }
 ];
 
 const state = {
@@ -675,7 +676,7 @@ async function runSelfTestsFromPerf(mode) {
   if (state.selfTest.running) return;
 
   const targetBatches = mode === 'latest'
-    ? [SELF_TEST_BATCHES[SELF_TEST_BATCHES.length - 1]]
+    ? SELF_TEST_BATCHES.slice(-2)
     : SELF_TEST_BATCHES.slice();
 
   state.selfTest = {
