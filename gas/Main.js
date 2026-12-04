@@ -297,7 +297,7 @@ function handleCalendarApiPost(payload) {
         break;
       case 'getTempCoaches':
       case 'apiGetTempCoaches':
-        data = apiGetTempCoaches(resolvedGroupId, verifiedUserId);
+        data = apiGetTempCoaches(resolvedGroupId, verifiedUserId, payload.monthStr || payload.yearMonth || payload.currentMonthStr);
         break;
       case 'createTempCoach':
       case 'apiCreateTempCoach':
@@ -335,7 +335,7 @@ function handleCalendarApiPost(payload) {
           verifiedUserId,
           payload.tempCoachId,
           payload.realCoachId,
-          payload.currentMonthStr || payload.monthStr
+          payload.monthStr || payload.yearMonth || payload.currentMonthStr
         );
         break;
       case 'runSelfTestsBatch':

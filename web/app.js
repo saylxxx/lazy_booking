@@ -3255,6 +3255,14 @@ function syncMonthDataTrainers(trainers) {
   }
 }
 
+function getActiveTempCoachMonthStr() {
+  if (state.currentMonthStr && /^\d{4}-\d{2}$/.test(state.currentMonthStr)) {
+    return state.currentMonthStr;
+  }
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+}
+
 function renderTempCoachList() {
   const listEl = document.getElementById('tempCoachList');
   if (!listEl) return;
@@ -3267,12 +3275,15 @@ function renderTempCoachList() {
 
   listEl.innerHTML = list.map(tc => {
     const emojiStr = tc.avatarEmoji || tc.emoji || '👤';
-    const count = Number(tc.bookedCount) || 0;
+    const totalCount = Number(tc.bookedCount) || 0;
+    const monthCount = (tc.monthBookedCount !== undefined && tc.monthBookedCount !== null)
+      ? (Number(tc.monthBookedCount) || 0)
+      : totalCount;
     return `
       <div class="temp-coach-row" data-temp-coach-id="${escapeHtml(tc.userId)}">
         <div class="temp-coach-info">
           <div class="temp-coach-name">${escapeHtml(emojiStr)} ${escapeHtml(tc.displayName || '臨時教練')}<span class="temp-tag-badge">臨時</span></div>
-          <div class="temp-coach-meta">名下課表：${count} 堂</div>
+          <div class="temp-coach-meta">本月 ${monthCount} 堂（全期剩餘 ${totalCount} 堂）</div>
         </div>
         <div class="temp-coach-actions">
           <button type="button" class="btn-temp-bind" data-bind-id="${escapeHtml(tc.userId)}" onclick="openBindTempCoachPanel('${escapeHtml(tc.userId)}')">🔗 綁定真實教練</button>
@@ -3287,12 +3298,17 @@ async function openTempCoachModal() {
   if (state.isCacheReadOnly) return;
   if (!getUserCapabilities().canManageMembers) return;
 
+  const targetMonth = getActiveTempCoachMonthStr();
   const modalBg = document.getElementById('tempCoachModalBg');
+  const monthBanner = document.getElementById('tempCoachMonthBanner');
   const listEl = document.getElementById('tempCoachList');
   const errBox = document.getElementById('tempCoachErrBox');
   const nameInp = document.getElementById('tempCoachNameInput');
   const emojiInp = document.getElementById('tempCoachEmojiInput');
 
+  if (monthBanner) {
+    monthBanner.textContent = `目前轉移月份：${targetMonth}`;
+  }
   if (errBox) {
     errBox.textContent = '';
     errBox.style.display = 'none';
@@ -3304,17 +3320,22 @@ async function openTempCoachModal() {
   if (listEl) listEl.innerHTML = `<div class="ov-empty">⏳ 正在載入臨時教練清單...</div>`;
   if (modalBg) modalBg.style.display = 'flex';
 
-  await refreshTempCoachesData();
+  await refreshTempCoachesData(targetMonth);
 }
 
-async function refreshTempCoachesData() {
+async function refreshTempCoachesData(monthStr) {
   const listEl = document.getElementById('tempCoachList');
+  const targetMonth = monthStr || getActiveTempCoachMonthStr();
   state.tempCoachesLoading = true;
   try {
-    const res = await callGasApi('apiGetTempCoaches', {}, false);
+    const res = await callGasApi('apiGetTempCoaches', { monthStr: targetMonth }, false);
     if (!res || res.needSelectGroup) {
       closeModalById('tempCoachModalBg');
       return;
+    }
+    const monthBanner = document.getElementById('tempCoachMonthBanner');
+    if (monthBanner) {
+      monthBanner.textContent = `目前轉移月份：${res.monthStr || targetMonth}`;
     }
     state.tempCoaches = Array.isArray(res.tempCoaches) ? res.tempCoaches : [];
     state.realCoaches = Array.isArray(res.realCoaches) ? res.realCoaches : [];
@@ -3381,13 +3402,13 @@ async function submitCreateTempCoach() {
       state.monthData.trainers = [...(state.monthData.trainers || []), res.coach];
     }
     if (res.coach) {
-      state.tempCoaches = [...(state.tempCoaches || []), Object.assign({ bookedCount: 0 }, res.coach)];
+      state.tempCoaches = [...(state.tempCoaches || []), Object.assign({ bookedCount: 0, monthBookedCount: 0 }, res.coach)];
       renderTempCoachList();
     }
     if (nameInp) nameInp.value = '';
     if (emojiInp) emojiInp.value = '';
     showToast(`✅ 已建立臨時教練「${(res.coach && (res.coach.avatarEmoji || res.coach.emoji)) || ''} ${displayName}」`, 'success');
-    await refreshTempCoachesData();
+    await refreshTempCoachesData(getActiveTempCoachMonthStr());
   } catch (err) {
     if (err && err.message === 'AUTH_REDIRECT') return;
     const msg = (err && err.message) ? err.message : String(err);
@@ -3449,15 +3470,25 @@ function openBindTempCoachPanel(tempCoachId) {
   const target = (state.tempCoaches || []).find(tc => tc.userId === tempCoachId);
   if (!target) return;
 
+  const targetMonth = getActiveTempCoachMonthStr();
+  const totalCount = Number(target.bookedCount) || 0;
+  const monthCount = (target.monthBookedCount !== undefined && target.monthBookedCount !== null)
+    ? (Number(target.monthBookedCount) || 0)
+    : totalCount;
+
   state.bindingTempCoachId = tempCoachId;
   const box = document.getElementById('tempCoachBindBox');
   const titleEl = document.getElementById('tempBindTitle');
+  const descEl = document.getElementById('tempBindDesc');
   const sel = document.getElementById('bindRealCoachSelect');
   const conflictBox = document.getElementById('bindConflictBox');
   const confirmBtn = document.getElementById('btnConfirmBindTempCoach');
 
   if (titleEl) {
-    titleEl.textContent = `🔗 綁定「${target.avatarEmoji || target.emoji || '👤'} ${target.displayName}」（名下 ${Number(target.bookedCount) || 0} 堂課）`;
+    titleEl.textContent = `🔗 綁定「${target.avatarEmoji || target.emoji || '👤'} ${target.displayName}」（${targetMonth} 本月 ${monthCount} 堂／全期剩餘 ${totalCount} 堂）`;
+  }
+  if (descEl) {
+    descEl.innerHTML = `將合併轉移該臨時教練於 <strong>${escapeHtml(targetMonth)}</strong> 的課表至目標真實教練（保留真實教練原有排程，僅檢查今天及未來衝堂；若其他月份仍有課表將保留臨時教練帳號）。`;
   }
   if (conflictBox) {
     conflictBox.textContent = '';
@@ -3507,12 +3538,13 @@ async function submitBindTempCoach() {
     return;
   }
 
+  const targetMonth = getActiveTempCoachMonthStr();
   const tempObj = (state.tempCoaches || []).find(tc => tc.userId === tempCoachId);
   const realObj = (state.realCoaches || []).find(rc => rc.userId === realCoachId);
   const tempLabel = tempObj ? tempObj.displayName : '此臨時教練';
   const realLabel = realObj ? realObj.displayName : '目標真實教練';
 
-  if (!confirm(`確定將「${tempLabel}」名下全部（含過去與未來）課表轉移給「${realLabel}」，並移除此臨時教練嗎？`)) {
+  if (!confirm(`確定將「${tempLabel}」在 ${targetMonth} 的課表合併轉移給「${realLabel}」嗎？（保留真實教練原有課表；若其他月份無殘留課表則自動移除臨時教練）`)) {
     return;
   }
 
@@ -3534,7 +3566,8 @@ async function submitBindTempCoach() {
     const res = await callGasApi('apiBindTempCoach', {
       tempCoachId,
       realCoachId,
-      currentMonthStr: state.currentMonthStr
+      monthStr: targetMonth,
+      currentMonthStr: targetMonth
     }, true);
     if (!res || res.needSelectGroup) return;
 
@@ -3546,12 +3579,28 @@ async function submitBindTempCoach() {
     }
 
     closeBindTempCoachPanel();
-    state.tempCoaches = (state.tempCoaches || []).filter(tc => tc.userId !== tempCoachId);
-    renderTempCoachList();
 
     const transferred = Number(res.transferredCount) || 0;
-    showToast(`✅ 已成功轉移 ${transferred} 堂課表至「${realLabel}」並移除臨時教練！`, 'success', 4200);
-    await loadMonth(state.currentMonthStr || '', false, { skipCache: true });
+    const remaining = Number(res.remainingCount) || 0;
+    const resolvedMonth = res.monthStr || targetMonth;
+
+    if (res.deletedTempCoach === false) {
+      state.tempCoaches = (state.tempCoaches || []).map(tc => {
+        if (tc.userId !== tempCoachId) return tc;
+        return Object.assign({}, tc, {
+          monthBookedCount: 0,
+          bookedCount: remaining
+        });
+      });
+      renderTempCoachList();
+      showToast(`✅ 已轉移 ${resolvedMonth} 共 ${transferred} 堂（尚有 ${remaining} 堂在其他月份，保留臨時教練帳號）`, 'success', 4800);
+    } else {
+      state.tempCoaches = (state.tempCoaches || []).filter(tc => tc.userId !== tempCoachId);
+      renderTempCoachList();
+      showToast(`✅ 已轉移 ${resolvedMonth} 共 ${transferred} 堂，無剩餘課表已自動移除`, 'success', 4500);
+    }
+
+    await loadMonth(state.currentMonthStr || resolvedMonth || '', false, { skipCache: true });
   } catch (err) {
     if (err && err.message === 'AUTH_REDIRECT') return;
     const msg = (err && err.message) ? err.message : String(err);

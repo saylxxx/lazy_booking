@@ -1747,28 +1747,34 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await expect(slotEl).toContainText('🧚‍♀️');
   });
 
-  test('Case 20：管理者將臨時教練綁定至真實教練（含衝堂提示與成功轉移刷新月曆）', async ({ page }) => {
+  test('Case 20：管理者按月綁定臨時教練（帶入 monthStr、衝堂阻擋、保留虛擬教練與無殘留自動移除）', async ({ page }) => {
     await setupMockLiffAndConfig(page);
 
-    const tempCoach = {
+    const tempCoachBase = {
       userId: 'TEMP_COACH_1733300000000_E2E3',
       displayName: '待轉正阿強',
       emoji: '🦁',
       avatarEmoji: '🦁',
       role: 'trainer',
-      isTemp: true,
-      bookedCount: 2
+      isTemp: true
     };
-    let boundDone = false;
-    let bindAttempt = 0;
+    let decBound = false;
+    let janBound = false;
+    let decAttempt = 0;
+    const getTempReqs = [];
+    const bindReqs = [];
 
     await page.route(MOCK_API_URL, async route => {
       const req = JSON.parse(route.request().postData() || '{}');
       if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
-        const slot = boundDone
+        const reqYm = req.monthStr || '2026-12';
+        const isJan = reqYm === '2027-01';
+        const isBound = isJan ? janBound : decBound;
+        const slotDate = isJan ? '2027-01-12' : '2026-12-10';
+        const slot = isBound
           ? {
-            scheduleId: 'SC_T20_A',
-            date: '2026-12-10',
+            scheduleId: isJan ? 'SC_T20_JAN' : 'SC_T20_DEC',
+            date: slotDate,
             hour: 10,
             status: 'BOOKED',
             trainerId: MOCK_TRAINER.userId,
@@ -1777,71 +1783,105 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
             deductedTxId: ''
           }
           : {
-            scheduleId: 'SC_T20_A',
-            date: '2026-12-10',
+            scheduleId: isJan ? 'SC_T20_JAN' : 'SC_T20_DEC',
+            date: slotDate,
             hour: 10,
             status: 'BOOKED',
-            trainerId: tempCoach.userId,
-            trainerName: tempCoach.displayName,
-            trainerTag: tempCoach.avatarEmoji,
+            trainerId: tempCoachBase.userId,
+            trainerName: tempCoachBase.displayName,
+            trainerTag: tempCoachBase.avatarEmoji,
             deductedTxId: ''
           };
-        const trainers = boundDone
+        const trainers = janBound
           ? [Object.assign({}, MOCK_TRAINER, { isTemp: false })]
-          : [Object.assign({}, MOCK_TRAINER, { isTemp: false }), tempCoach];
+          : [Object.assign({}, MOCK_TRAINER, { isTemp: false }), tempCoachBase];
 
         await route.fulfill({
           status: 200,
           contentType: 'application/json; charset=utf-8',
           body: JSON.stringify(wrapApiSuccess(createBaseMonthData({
             currentUser: MOCK_ADMIN_STUDENT,
+            monthStr: reqYm,
             trainers: trainers,
-            slots: { '2026-12-10_10': slot }
+            slots: { [`${slotDate}_10`]: slot }
           })))
         });
         return;
       }
       if (req.action === 'apiGetTempCoaches' || req.action === 'getTempCoaches') {
+        getTempReqs.push(req);
+        const reqYm = req.monthStr || '2026-12';
+        const decLeft = decBound ? 0 : 2;
+        const janLeft = janBound ? 0 : 1;
+        const totalLeft = decLeft + janLeft;
+        const monthLeft = reqYm === '2027-01' ? janLeft : decLeft;
+        const tempList = janBound
+          ? []
+          : [Object.assign({}, tempCoachBase, { bookedCount: totalLeft, monthBookedCount: monthLeft })];
         await route.fulfill({
           status: 200,
           contentType: 'application/json; charset=utf-8',
           body: JSON.stringify(wrapApiSuccess({
             ok: true,
             groupId: MOCK_GROUP_ID,
-            tempCoaches: boundDone ? [] : [tempCoach],
+            monthStr: reqYm,
+            tempCoaches: tempList,
             realCoaches: [{ userId: MOCK_TRAINER.userId, displayName: MOCK_TRAINER.displayName, avatarEmoji: MOCK_TRAINER.avatarEmoji }]
           }))
         });
         return;
       }
       if (req.action === 'apiBindTempCoach' || req.action === 'bindTempCoach') {
-        bindAttempt++;
-        if (bindAttempt === 1) {
+        bindReqs.push(req);
+        if (req.monthStr === '2026-12') {
+          decAttempt++;
+          if (decAttempt === 1) {
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/json; charset=utf-8',
+              body: JSON.stringify({
+                ok: false,
+                errorCode: 'BIND_CONFLICT',
+                conflictTarget: 'trainer',
+                message: '目標教練在 2026-12 有 1 個今天或未來時段衝堂，已中斷轉移',
+                conflicts: [
+                  { groupId: MOCK_GROUP_ID_2, groupName: MOCK_GROUP_NAME_2, date: '2026-12-10', hour: 10, myRole: 'trainer' }
+                ]
+              })
+            });
+            return;
+          }
+          decBound = true;
           await route.fulfill({
             status: 200,
             contentType: 'application/json; charset=utf-8',
-            body: JSON.stringify({
-              ok: false,
-              errorCode: 'BIND_CONFLICT',
-              conflictTarget: 'trainer',
-              message: '目標教練在 1 個時段已有衝堂，已中斷轉移',
-              conflicts: [
-                { groupId: MOCK_GROUP_ID_2, groupName: MOCK_GROUP_NAME_2, date: '2026-12-10', hour: 10, myRole: 'trainer' }
-              ]
-            })
+            body: JSON.stringify(wrapApiSuccess({
+              ok: true,
+              monthStr: '2026-12',
+              transferredCount: 2,
+              remainingCount: 1,
+              deletedTempCoach: false,
+              tempCoachId: tempCoachBase.userId,
+              realCoachId: MOCK_TRAINER.userId,
+              affectedMonths: ['2026-11', '2026-12', '2027-01'],
+              trainers: [Object.assign({}, MOCK_TRAINER, { isTemp: false }), tempCoachBase]
+            }))
           });
           return;
         }
-        boundDone = true;
+        janBound = true;
         await route.fulfill({
           status: 200,
           contentType: 'application/json; charset=utf-8',
           body: JSON.stringify(wrapApiSuccess({
             ok: true,
-            transferredCount: 2,
-            tempCoachId: tempCoach.userId,
+            monthStr: '2027-01',
+            transferredCount: 1,
+            remainingCount: 0,
+            deletedTempCoach: true,
+            tempCoachId: tempCoachBase.userId,
             realCoachId: MOCK_TRAINER.userId,
-            affectedMonths: ['2026-10', '2026-12'],
+            affectedMonths: ['2026-12', '2027-01', '2027-02'],
             trainers: [Object.assign({}, MOCK_TRAINER, { isTemp: false })]
           }))
         });
@@ -1863,30 +1903,61 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await page.click('#tabOverview');
     await expect(page.locator('#viewOverview [data-slot-key="2026-12-10_10"]')).toContainText('🦁');
 
-    // 開啟臨時教練管理 -> 點擊綁定真實教練
+    // 1. 於 2026-12 開啟臨時教練管理：確認帶入 monthStr、顯示「目前轉移月份：2026-12」與「本月 2 堂（全期剩餘 3 堂）」
     await page.click('#btnTempCoaches');
     await expect(page.locator('#tempCoachModalBg')).toBeVisible();
+    expect(getTempReqs[0].monthStr).toBe('2026-12');
+    await expect(page.locator('#tempCoachMonthBanner')).toContainText('目前轉移月份：2026-12');
     await expect(page.locator('#tempCoachList')).toContainText('待轉正阿強');
-    await expect(page.locator('#tempCoachList')).toContainText('名下課表：2 堂');
+    await expect(page.locator('#tempCoachList')).toContainText('本月 2 堂（全期剩餘 3 堂）');
 
-    await page.click(`.btn-temp-bind[data-bind-id="${tempCoach.userId}"]`);
+    await page.click(`.btn-temp-bind[data-bind-id="${tempCoachBase.userId}"]`);
     await expect(page.locator('#tempCoachBindBox')).toBeVisible();
     await page.selectOption('#bindRealCoachSelect', MOCK_TRAINER.userId);
 
-    // 第一次嘗試：回傳衝堂 -> 顯示衝堂時段，臨時教練仍在列表中
+    // 2. 第一次嘗試（2026-12 衝堂）：帶入 monthStr='2026-12'，顯示衝堂時段，臨時教練仍在列表
     await page.click('#btnConfirmBindTempCoach');
+    expect(bindReqs[0].monthStr).toBe('2026-12');
     await expect(page.locator('#bindConflictBox')).toBeVisible();
     await expect(page.locator('#bindConflictBox')).toContainText('12/10 10:00');
     await expect(page.locator('#bindConflictBox')).toContainText(MOCK_GROUP_NAME_2);
     await expect(page.locator('#tempCoachList')).toContainText('待轉正阿強');
 
-    // 第二次嘗試：成功轉移 -> 臨時教練自管理列表消失，月曆更新為真實教練 🧚‍♀️
+    // 3. 第二次嘗試（2026-12 成功，deletedTempCoach=false）：保留臨時教練、更新為本月 0 堂（全期剩餘 1 堂）、顯示保留提示並刷新月曆
     await page.click('#btnConfirmBindTempCoach');
+    expect(bindReqs[1].monthStr).toBe('2026-12');
     await expect(page.locator('#tempCoachBindBox')).toBeHidden();
-    await expect(page.locator('#tempCoachList')).toContainText('目前尚未建立任何臨時教練');
+    await expect(page.locator('#tempCoachList')).toContainText('待轉正阿強');
+    await expect(page.locator('#tempCoachList')).toContainText('本月 0 堂（全期剩餘 1 堂）');
+    await expect(page.locator('#toastEl')).toContainText('已轉移 2026-12 共 2 堂（尚有 1 堂在其他月份，保留臨時教練帳號）');
+
     await page.click('#btnCloseTempCoachModal');
     await expect(page.locator('#viewOverview [data-slot-key="2026-12-10_10"]')).toContainText('🧚‍♀️');
     await expect(page.locator('#viewOverview [data-slot-key="2026-12-10_10"]')).not.toContainText('臨時');
+
+    // 4. 切換至 2027-01 再次綁定（deletedTempCoach=true）：帶入 monthStr='2027-01'，轉空後自列表移除並顯示自動移除提示
+    await page.click('#btnNextMonth');
+    await expect(page.locator('#monthLabel')).toContainText('2027 年 1 月');
+    await expect(page.locator('#viewOverview [data-slot-key="2027-01-12_10"]')).toContainText('🦁');
+
+    await page.click('#btnTempCoaches');
+    await expect(page.locator('#tempCoachModalBg')).toBeVisible();
+    expect(getTempReqs[getTempReqs.length - 1].monthStr).toBe('2027-01');
+    await expect(page.locator('#tempCoachMonthBanner')).toContainText('目前轉移月份：2027-01');
+    await expect(page.locator('#tempCoachList')).toContainText('本月 1 堂（全期剩餘 1 堂）');
+
+    await page.click(`.btn-temp-bind[data-bind-id="${tempCoachBase.userId}"]`);
+    await page.selectOption('#bindRealCoachSelect', MOCK_TRAINER.userId);
+    await page.click('#btnConfirmBindTempCoach');
+
+    expect(bindReqs[2].monthStr).toBe('2027-01');
+    await expect(page.locator('#tempCoachBindBox')).toBeHidden();
+    await expect(page.locator('#tempCoachList')).toContainText('目前尚未建立任何臨時教練');
+    await expect(page.locator('#toastEl')).toContainText('已轉移 2027-01 共 1 堂，無剩餘課表已自動移除');
+
+    await page.click('#btnCloseTempCoachModal');
+    await expect(page.locator('#viewOverview [data-slot-key="2027-01-12_10"]')).toContainText('🧚‍♀️');
+    await expect(page.locator('#viewOverview [data-slot-key="2027-01-12_10"]')).not.toContainText('臨時');
   });
 
   test('Case 21：?perf=1 後端自測權限隔離、6 批自動全跑、僅測最新批次與首屏統計零污染', async ({ page }) => {

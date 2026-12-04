@@ -1460,11 +1460,22 @@ function runSelfTests(options) {
         assert(afterUnassign.slots['2026-12-08_10'] && afterUnassign.slots['2026-12-08_10'].status === 'OPEN' && afterUnassign.slots['2026-12-08_10'].trainerId === '', '35. 取消後應保留學生原本的開放時段且清空教練資訊');
       });
 
-      // 測試 36：bindTempCoach 過去與未來全部課表轉移、跨群衝堂中斷與多月快取失效
-      runCase(36, 'bindTempCoach 跨月全轉移、衝堂中斷與快取失效', () => {
-        // 幫臨時教練 A 安排過去月份（2026-10-15 10:00）與未來月份（2027-02-20 14:00）各 1 堂
+      // 測試 36：bindTempCoach 按月合併轉移（不動過去重疊、攔截今天／未來衝堂、有殘留保留虛擬教練、無殘留才刪除）
+      runCase(36, 'bindTempCoach 按月合併轉移、今日未來衝堂攔截與殘留判定', () => {
+        const todayStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd');
+        const todayYm = todayStr.slice(0, 7);
+        const pastYm = shiftYearMonth(todayYm, -1);
+        const futureYm = shiftYearMonth(todayYm, 1);
+        const pastDate = `${pastYm}-10`;
+        const pastRealDate = `${pastYm}-12`;
+        const futureDateA = `${futureYm}-15`;
+        const futureDateB = `${futureYm}-16`;
+        const futureRealDate = `${futureYm}-18`;
+
+        // 1. 準備跨三個月的課表：
+        // - pastYm：臨教 10:00（與真實教練他群過去同日重疊，不應擋綁定）＋ 真實教練原有 14:00（應合併保留）
         upsertScheduleRow(SANDBOX_TEMP_G1, {
-          date: '2026-10-15',
+          date: pastDate,
           hour: 10,
           status: 'BOOKED',
           trainerId: tempCoachIdA,
@@ -1472,51 +1483,197 @@ function runSelfTests(options) {
           studentIds: TEMP_ADMIN_STU
         });
         upsertScheduleRow(SANDBOX_TEMP_G1, {
-          date: '2027-02-20',
+          date: pastRealDate,
           hour: 14,
           status: 'BOOKED',
-          trainerId: tempCoachIdA,
-          trainerName: '臨時重訓阿強',
+          trainerId: TEMP_REAL_COACH,
+          trainerName: '真實教練小明',
           studentIds: TEMP_ADMIN_STU
         });
-
-        // 情境 A：真實教練在他群於 2027-02-20 14:00 已有課 -> 綁定必須中斷並回傳 conflicts
         upsertScheduleRow(SANDBOX_TEMP_G2, {
-          date: '2027-02-20',
-          hour: 14,
+          date: pastDate,
+          hour: 10,
           status: 'BOOKED',
           trainerId: TEMP_REAL_COACH,
           trainerName: '真實教練小明',
           studentIds: TEMP_OTHER_STU
         });
-        const bindConflict = apiBindTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, tempCoachIdA, TEMP_REAL_COACH, '2026-12');
+
+        // - todayYm（今天）：臨教 18:00（與真實教練他群今天衝堂）＋ 真實教練原有 19:00（應合併保留）
+        upsertScheduleRow(SANDBOX_TEMP_G1, {
+          date: todayStr,
+          hour: 18,
+          status: 'BOOKED',
+          trainerId: tempCoachIdA,
+          trainerName: '臨時重訓阿強',
+          studentIds: TEMP_ADMIN_STU
+        });
+        upsertScheduleRow(SANDBOX_TEMP_G1, {
+          date: todayStr,
+          hour: 19,
+          status: 'BOOKED',
+          trainerId: TEMP_REAL_COACH,
+          trainerName: '真實教練小明',
+          studentIds: TEMP_ADMIN_STU
+        });
+        upsertScheduleRow(SANDBOX_TEMP_G2, {
+          date: todayStr,
+          hour: 18,
+          status: 'BOOKED',
+          trainerId: TEMP_REAL_COACH,
+          trainerName: '真實教練小明',
+          studentIds: TEMP_OTHER_STU
+        });
+
+        // - futureYm：臨教 2 堂（其中一堂與真實教練他群未來衝堂）＋ 真實教練原有 1 堂（應合併保留）
+        upsertScheduleRow(SANDBOX_TEMP_G1, {
+          date: futureDateA,
+          hour: 10,
+          status: 'BOOKED',
+          trainerId: tempCoachIdA,
+          trainerName: '臨時重訓阿強',
+          studentIds: TEMP_ADMIN_STU
+        });
+        upsertScheduleRow(SANDBOX_TEMP_G1, {
+          date: futureDateB,
+          hour: 11,
+          status: 'BOOKED',
+          trainerId: tempCoachIdA,
+          trainerName: '臨時重訓阿強',
+          studentIds: TEMP_ADMIN_STU
+        });
+        upsertScheduleRow(SANDBOX_TEMP_G1, {
+          date: futureRealDate,
+          hour: 15,
+          status: 'BOOKED',
+          trainerId: TEMP_REAL_COACH,
+          trainerName: '真實教練小明',
+          studentIds: TEMP_ADMIN_STU
+        });
+        upsertScheduleRow(SANDBOX_TEMP_G2, {
+          date: futureDateA,
+          hour: 10,
+          status: 'BOOKED',
+          trainerId: TEMP_REAL_COACH,
+          trainerName: '真實教練小明',
+          studentIds: TEMP_OTHER_STU
+        });
+
+        // 驗證 apiGetTempCoaches(monthStr) 正確回傳當月 monthBookedCount 與全期 bookedCount
+        const tempStatPast = apiGetTempCoaches(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, pastYm);
+        const coachStatPast = tempStatPast.tempCoaches.find(c => c.userId === tempCoachIdA);
         assert(
-          bindConflict && bindConflict.ok === false &&
-          bindConflict.errorCode === 'BIND_CONFLICT' &&
-          Array.isArray(bindConflict.conflicts) && bindConflict.conflicts.length === 1 &&
-          bindConflict.conflicts[0].date === '2027-02-20' && bindConflict.conflicts[0].hour === 14,
-          '36. 真實教練跨群衝堂時必須中斷綁定並回傳衝堂時段清單'
+          tempStatPast.ok === true && tempStatPast.monthStr === pastYm &&
+          coachStatPast && coachStatPast.monthBookedCount === 1 && coachStatPast.bookedCount === 4,
+          '36. apiGetTempCoaches(pastYm) 應回傳 monthBookedCount=1 與 bookedCount=4'
+        );
+        const tempStatFuture = apiGetTempCoaches(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, futureYm);
+        const coachStatFuture = tempStatFuture.tempCoaches.find(c => c.userId === tempCoachIdA);
+        assert(
+          tempStatFuture.ok === true && coachStatFuture &&
+          coachStatFuture.monthBookedCount === 2 && coachStatFuture.bookedCount === 4,
+          '36. apiGetTempCoaches(futureYm) 應回傳 monthBookedCount=2 與 bookedCount=4'
+        );
+
+        const cache = CacheService.getScriptCache();
+
+        // 2. 情境 A：轉移 pastYm -> 過去日期跨群重疊不擋下綁定；合併保留真實教練原有課表；因尚有他月課表而保留虛擬教練
+        apiGetMonthData(SANDBOX_TEMP_G1, TEMP_REAL_COACH, '真實教練小明', pastYm, false);
+        const bindPast = apiBindTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, tempCoachIdA, TEMP_REAL_COACH, pastYm);
+        assert(
+          bindPast && bindPast.ok === true &&
+          bindPast.monthStr === pastYm &&
+          bindPast.transferredCount === 1 &&
+          bindPast.remainingCount === 3 &&
+          bindPast.deletedTempCoach === false,
+          '36. 過去月份跨群重疊不應擋下綁定，且因尚有 3 堂他月課表應回傳 deletedTempCoach=false, remainingCount=3'
+        );
+        assert(getUser(SANDBOX_TEMP_G1, tempCoachIdA, { bypassCache: true }) !== null, '36. 尚有他月課表時不可刪除臨時教練');
+        assert(getCachedMonthPayload(SANDBOX_TEMP_G1, pastYm) === null, '36. 按月轉移後應清除該月 cal_month 快取');
+        assert(cache.get(getBusyCacheKey(TEMP_REAL_COACH, pastYm)) === null, '36. 按月轉移後應清除真實教練該月 busy_* 快取');
+
+        const pastAfter = apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', pastYm, false);
+        assert(
+          pastAfter.slots[`${pastDate}_10`] &&
+          pastAfter.slots[`${pastDate}_10`].trainerId === TEMP_REAL_COACH &&
+          pastAfter.slots[`${pastDate}_10`].trainerName === '真實教練小明',
+          '36. pastYm 臨時教練課表應成功轉移給真實教練'
+        );
+        assert(
+          pastAfter.slots[`${pastRealDate}_14`] &&
+          pastAfter.slots[`${pastRealDate}_14`].trainerId === TEMP_REAL_COACH,
+          '36. 合併轉移必須完整保留真實教練在 pastYm 原有課表'
+        );
+
+        // 3. 情境 B：省略 monthStr（預設台灣當月 todayYm）-> 今天衝堂仍須攔截，解除後合併轉移並保留臨時教練
+        const bindTodayConflict = apiBindTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, tempCoachIdA, TEMP_REAL_COACH);
+        assert(
+          bindTodayConflict && bindTodayConflict.ok === false &&
+          bindTodayConflict.errorCode === 'BIND_CONFLICT' &&
+          Array.isArray(bindTodayConflict.conflicts) && bindTodayConflict.conflicts.length === 1 &&
+          bindTodayConflict.conflicts[0].date === todayStr && bindTodayConflict.conflicts[0].hour === 18,
+          '36. 未傳 monthStr 應預設當月並攔截今天同時段跨群衝堂'
+        );
+        replaceMonthScheduleRows(SANDBOX_TEMP_G2, todayYm, []);
+        const bindTodayOk = apiBindTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, tempCoachIdA, TEMP_REAL_COACH);
+        assert(
+          bindTodayOk && bindTodayOk.ok === true &&
+          bindTodayOk.monthStr === todayYm &&
+          bindTodayOk.transferredCount === 1 &&
+          bindTodayOk.remainingCount === 2 &&
+          bindTodayOk.deletedTempCoach === false,
+          '36. 解除今天衝堂後應成功轉移當月 1 堂並因 futureYm 尚有 2 堂保留臨時教練'
+        );
+        const todayAfter = apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', todayYm, false);
+        assert(
+          todayAfter.slots[`${todayStr}_18`].trainerId === TEMP_REAL_COACH &&
+          todayAfter.slots[`${todayStr}_19`].trainerId === TEMP_REAL_COACH,
+          '36. 當月轉移後新轉移課表與真實教練原有課表皆應保留'
+        );
+
+        // 4. 情境 C：轉移 futureYm 時遇未來跨群衝堂 -> 整批中斷、0 寫入、保留臨時教練
+        const bindFutureConflict = apiBindTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, tempCoachIdA, TEMP_REAL_COACH, futureYm);
+        assert(
+          bindFutureConflict && bindFutureConflict.ok === false &&
+          bindFutureConflict.errorCode === 'BIND_CONFLICT' &&
+          Array.isArray(bindFutureConflict.conflicts) && bindFutureConflict.conflicts.length === 1 &&
+          bindFutureConflict.conflicts[0].date === futureDateA && bindFutureConflict.conflicts[0].hour === 10,
+          '36. 未來月份跨群衝堂必須整批中斷並回傳 BIND_CONFLICT'
         );
         assert(getUser(SANDBOX_TEMP_G1, tempCoachIdA, { bypassCache: true }) !== null, '36. 綁定中斷後臨時教練不可被刪除');
-        const octUnchanged = apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', '2026-10', false);
-        assert(octUnchanged.slots['2026-10-15_10'].trainerId === tempCoachIdA, '36. 綁定中斷時不可產生部分轉移');
+        const futureUnchanged = apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', futureYm, false);
+        assert(futureUnchanged.slots[`${futureDateB}_11`].trainerId === tempCoachIdA, '36. 綁定中斷時同月其他時段不可產生部分轉移');
 
-        // 情境 B：移除他群衝堂，預熱過去／未來月與 busy 快取後執行綁定轉移
-        replaceMonthScheduleRows(SANDBOX_TEMP_G2, '2027-02', []);
-        const cache = CacheService.getScriptCache();
-        apiGetMonthData(SANDBOX_TEMP_G1, TEMP_REAL_COACH, '真實教練小明', '2026-10', false);
-        apiGetMonthData(SANDBOX_TEMP_G1, TEMP_REAL_COACH, '真實教練小明', '2027-02', false);
+        // 5. 情境 D：移除未來他群衝堂後轉移 futureYm -> 最後 2 堂轉空，remainingCount=0, deletedTempCoach=true，自動刪除虛擬教練並清快取
+        replaceMonthScheduleRows(SANDBOX_TEMP_G2, futureYm, []);
+        apiGetMonthData(SANDBOX_TEMP_G1, TEMP_REAL_COACH, '真實教練小明', futureYm, false);
+        getActiveGroupUsers(SANDBOX_TEMP_G1);
 
-        const bindOk = apiBindTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, tempCoachIdA, TEMP_REAL_COACH, '2026-12');
-        assert(bindOk && bindOk.ok === true && bindOk.transferredCount === 2, '36. 無衝堂綁定應成功轉移過去與未來共 2 堂課表');
-        assert(getUser(SANDBOX_TEMP_G1, tempCoachIdA, { bypassCache: true }) === null, '36. 綁定完成後臨時教練應自 Users 表移除');
-        assert(getCachedMonthPayload(SANDBOX_TEMP_G1, '2026-10') === null && getCachedMonthPayload(SANDBOX_TEMP_G1, '2027-02') === null, '36. 綁定完成後所有受影響月快取應失效');
-        assert(cache.get(getBusyCacheKey(TEMP_REAL_COACH, '2026-10')) === null && cache.get(getBusyCacheKey(TEMP_REAL_COACH, '2027-02')) === null, '36. 綁定完成後應清除真實教練受影響月份 busy_* 快取');
+        const bindFutureOk = apiBindTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, tempCoachIdA, TEMP_REAL_COACH, futureYm);
+        assert(
+          bindFutureOk && bindFutureOk.ok === true &&
+          bindFutureOk.monthStr === futureYm &&
+          bindFutureOk.transferredCount === 2 &&
+          bindFutureOk.remainingCount === 0 &&
+          bindFutureOk.deletedTempCoach === true,
+          '36. 最後殘留月份轉空後應回傳 transferredCount=2, remainingCount=0, deletedTempCoach=true'
+        );
+        assert(getUser(SANDBOX_TEMP_G1, tempCoachIdA, { bypassCache: true }) === null, '36. 無剩餘課表後臨時教練應自 Users 表自動刪除');
+        assert(getCachedMonthPayload(SANDBOX_TEMP_G1, futureYm) === null, '36. 刪除虛擬教練後應清除該月 cal_month 快取');
+        assert(cache.get(getBusyCacheKey(TEMP_REAL_COACH, futureYm)) === null, '36. 轉移完成後應清除真實教練該月 busy_* 快取');
+        assert(
+          !getActiveGroupUsers(SANDBOX_TEMP_G1).some(u => u.userId === tempCoachIdA) &&
+          getUser(SANDBOX_TEMP_G1, tempCoachIdA) === null,
+          '36. deletedTempCoach=true 時應清除舊 users 快取，快取讀取不可再包含已移除虛擬教練'
+        );
 
-        const octAfter = apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', '2026-10', false);
-        const febAfter = apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', '2027-02', false);
-        assert(octAfter.slots['2026-10-15_10'].trainerId === TEMP_REAL_COACH && octAfter.slots['2026-10-15_10'].trainerName === '真實教練小明', '36. 過去月份課表應已轉移並更新 trainer_name');
-        assert(febAfter.slots['2027-02-20_14'].trainerId === TEMP_REAL_COACH && febAfter.slots['2027-02-20_14'].trainerName === '真實教練小明', '36. 未來月份課表應已轉移並更新 trainer_name');
+        const futureAfter = apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', futureYm, false);
+        assert(
+          futureAfter.slots[`${futureDateA}_10`].trainerId === TEMP_REAL_COACH &&
+          futureAfter.slots[`${futureDateB}_11`].trainerId === TEMP_REAL_COACH &&
+          futureAfter.slots[`${futureRealDate}_15`].trainerId === TEMP_REAL_COACH,
+          '36. futureYm 全部轉移課表與真實教練原有課表皆應完整合併保留'
+        );
       });
 
       // 測試 37：TEMP_COACH_ LINE API 底層防呆隔離與下游匯出／Flex 卡片相容

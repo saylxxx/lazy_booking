@@ -305,8 +305,9 @@
   <!-- 臨時教練管理 Modal（僅 canManageMembers === true 可開啟） -->
   <div id="tempCoachModalBg" class="modal-bg" onclick="closeModals(event)">
     <div class="modal temp-coach-modal" onclick="event.stopPropagation()">
-      <h3>🧑‍🏫 臨時教練管理</h3>
-      <p>建立尚未加入群組的臨時教練代表以代為排課；待真實教練加入並設為教練後，可一鍵綁定並轉移全部（過去與未來）課表。</p>
+      <h3 id="tempCoachModalTitle">🧑‍🏫 臨時教練管理</h3>
+      <div id="tempCoachMonthBanner" class="temp-month-banner">目前轉移月份：----</div>
+      <p>建立尚未加入群組的臨時教練代表以代為排課；綁定轉移將以目前瀏覽月份為單位合併至真實教練（保留真實教練既有課表，僅檢查今天及未來衝堂，待全期無殘留課表後自動移除臨時帳號）。</p>
 
       <div class="section-divider">目前群組臨時教練列表：</div>
       <div id="tempCoachList" class="temp-coach-list">
@@ -314,8 +315,8 @@
       </div>
 
       <div id="tempCoachBindBox" class="temp-bind-box" style="display:none;">
-        <div id="tempBindTitle" class="temp-bind-title">🔗 綁定真實教練並轉移課表</div>
-        <p class="temp-bind-desc">將轉移該臨時教練名下<strong>全部過去與未來課表</strong>至目標真實教練，並自動移除此臨時教練（若雙方有同時段衝堂將中斷轉移）。</p>
+        <div id="tempBindTitle" class="temp-bind-title">🔗 綁定真實教練並轉移本月課表</div>
+        <p id="tempBindDesc" class="temp-bind-desc">將合併轉移該臨時教練於目前月份的課表至目標真實教練（完全保留真實教練原有排程，僅檢查今天及未來衝堂；若其他月份仍有課表將保留臨時教練帳號）。</p>
         <div class="row-input">
           <span>目標真實教練</span>
           <select id="bindRealCoachSelect"></select>

@@ -1593,6 +1593,17 @@ textarea.io-box {
   margin: 10px 0;
 }
 
+.temp-month-banner {
+  background: #EFF6FF;
+  border: 1px solid #BFDBFE;
+  color: #1E40AF;
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  margin: 0 0 8px;
+}
+
 .temp-bind-title {
   font-size: 13px;
   font-weight: 800;

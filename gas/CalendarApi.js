@@ -1934,7 +1934,7 @@ function pickDefaultTempCoachEmoji_(activeUsers) {
   return '👤';
 }
 
-function apiGetTempCoaches(groupId, userId) {
+function apiGetTempCoaches(groupId, userId, monthStr) {
   const grp = resolveCalendarApiGroup(userId, groupId);
   if (!grp.ok || grp.needSelectGroup) return grp;
   groupId = grp.groupId;
@@ -1945,15 +1945,24 @@ function apiGetTempCoaches(groupId, userId) {
     return { ok: false, errorCode: 'FORBIDDEN', message: '僅限群組管理員可管理臨時教練' };
   }
 
+  const rawMonthStr = String(monthStr || '').trim();
+  const targetMonthStr = /^\d{4}-\d{2}$/.test(rawMonthStr)
+    ? rawMonthStr
+    : Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+
   const activeUsers = getActiveGroupUsers(groupId);
   const schedulesData = readSheetValuesTracked(SHEETS.SCHEDULES) || [];
   const bookedCountMap = {};
+  const monthBookedCountMap = {};
   for (let i = 1; i < schedulesData.length; i++) {
     const r = schedulesData[i];
     if (r[1] !== groupId || r[4] !== 'BOOKED') continue;
     const tid = String(r[5] || '').trim();
-    if (tid) {
-      bookedCountMap[tid] = (bookedCountMap[tid] || 0) + 1;
+    if (!tid) continue;
+    bookedCountMap[tid] = (bookedCountMap[tid] || 0) + 1;
+    const dStr = formatDateCell(r[2]);
+    if (dStr && dStr.slice(0, 7) === targetMonthStr) {
+      monthBookedCountMap[tid] = (monthBookedCountMap[tid] || 0) + 1;
     }
   }
 
@@ -1968,7 +1977,8 @@ function apiGetTempCoaches(groupId, userId) {
         emoji: u.avatarEmoji || '',
         avatarEmoji: u.avatarEmoji || '',
         isTemp: true,
-        bookedCount: bookedCountMap[u.userId] || 0
+        bookedCount: bookedCountMap[u.userId] || 0,
+        monthBookedCount: monthBookedCountMap[u.userId] || 0
       });
     } else {
       realCoaches.push({
@@ -1984,6 +1994,7 @@ function apiGetTempCoaches(groupId, userId) {
   return {
     ok: true,
     groupId: groupId,
+    monthStr: targetMonthStr,
     tempCoaches: tempCoaches,
     realCoaches: realCoaches
   };
@@ -2052,7 +2063,8 @@ function apiCreateTempCoach(groupId, userId, displayName, emoji, currentMonthStr
         avatarEmoji: finalEmoji,
         role: 'trainer',
         isTemp: true,
-        bookedCount: 0
+        bookedCount: 0,
+        monthBookedCount: 0
       },
       trainers: buildGroupTrainersList_(groupId)
     };
@@ -2301,7 +2313,7 @@ function apiAdminUnassignSlot(groupId, userId, monthStr, dateStr, hour) {
   }
 }
 
-function apiBindTempCoach(groupId, userId, tempCoachId, realCoachId, currentMonthStr) {
+function apiBindTempCoach(groupId, userId, tempCoachId, realCoachId, monthStr) {
   const grp = resolveCalendarApiGroup(userId, groupId);
   if (!grp.ok || grp.needSelectGroup) return grp;
   groupId = grp.groupId;
@@ -2321,6 +2333,15 @@ function apiBindTempCoach(groupId, userId, tempCoachId, realCoachId, currentMont
       return { ok: false, errorCode: 'INVALID_PARAMS', message: '請選擇有效的臨時教練與真實教練' };
     }
 
+    const now = new Date();
+    const todayStr = Utilities.formatDate(now, 'Asia/Taipei', 'yyyy-MM-dd');
+    const todayYm = todayStr.slice(0, 7);
+    const rawMonthStr = String(monthStr || '').trim();
+    if (rawMonthStr && !/^\d{4}-\d{2}$/.test(rawMonthStr)) {
+      return { ok: false, errorCode: 'INVALID_PARAMS', message: '無效的月份格式（需為 yyyy-MM）' };
+    }
+    const targetMonthStr = rawMonthStr || todayYm;
+
     const tempCoach = getUser(groupId, cleanTempId, { bypassCache: true });
     if (!tempCoach || tempCoach.status !== 'active' || tempCoach.role !== 'trainer') {
       return { ok: false, errorCode: 'NOT_FOUND', message: '找不到該臨時教練或已被移除' };
@@ -2331,32 +2352,35 @@ function apiBindTempCoach(groupId, userId, tempCoachId, realCoachId, currentMont
       return { ok: false, errorCode: 'INVALID_COACH', message: '目標真實教練不存在或尚未於本群組設為教練' };
     }
 
+    // 穿透快取直讀最新 Schedules
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
     const data = sheet ? sheet.getDataRange().getValues() : [];
     const numCols = Math.max(11, sheet ? sheet.getLastColumn() : 11);
 
-    const tempSlots = [];
+    const monthTempSlots = [];
     const sameGroupRealSlotKeys = new Set();
     for (let i = 1; i < data.length; i++) {
       while (data[i].length < numCols) data[i].push('');
       const r = data[i];
       if (r[1] !== groupId || r[4] !== 'BOOKED') continue;
       const dStr = formatDateCell(r[2]);
+      if (!dStr || dStr.slice(0, 7) !== targetMonthStr) continue;
       const hr = Number(r[3]);
       const tid = String(r[5] || '').trim();
       if (tid === cleanTempId) {
-        tempSlots.push({ idx: i, date: dStr, hour: hr });
+        monthTempSlots.push({ idx: i, date: dStr, hour: hr });
       } else if (tid === cleanRealId) {
         sameGroupRealSlotKeys.add(`${dStr}_${hr}`);
       }
     }
 
-    // 衝堂前置檢查（穿透快取：比對同群組與目標真實教練跨群組全部過去與未來 BOOKED 課表）
+    // 衝堂前置檢查：僅針對 targetMonthStr 內「今天及未來（>= todayStr）」時段，檢查同群與跨群 BOOKED 衝堂
     const conflicts = [];
-    if (tempSlots.length > 0) {
+    const upcomingSlots = monthTempSlots.filter(slot => slot.date >= todayStr);
+    if (upcomingSlots.length > 0) {
       const realCoachGroups = getUserActiveGroups(cleanRealId, { bypassCache: true });
       const currentGroupName = getGroupDisplayName(groupId, false);
-      tempSlots.forEach(slot => {
+      upcomingSlots.forEach(slot => {
         const key = `${slot.date}_${slot.hour}`;
         if (sameGroupRealSlotKeys.has(key)) {
           conflicts.push({
@@ -2378,53 +2402,64 @@ function apiBindTempCoach(groupId, userId, tempCoachId, realCoachId, currentMont
         ok: false,
         errorCode: 'BIND_CONFLICT',
         conflictTarget: 'trainer',
-        message: `目標教練在 ${conflicts.length} 個時段已有衝堂，已中斷轉移`,
+        message: `目標教練在 ${targetMonthStr} 有 ${conflicts.length} 個今天或未來時段衝堂，已中斷轉移`,
         conflicts: conflicts
       };
     }
 
-    const now = new Date();
-    const transferredMonthsSet = new Set();
-    const allAffectedMonthsSet = new Set();
+    // 按月合併轉移：僅更新 targetMonthStr 內該臨時教練的 BOOKED 列，完全保留真實教練原有排程與其他月份資料
+    const allAffectedMonthsSet = new Set([
+      shiftYearMonth(targetMonthStr, -1),
+      targetMonthStr,
+      shiftYearMonth(targetMonthStr, 1)
+    ]);
 
-    tempSlots.forEach(slot => {
-      data[slot.idx][5] = realCoach.userId;
-      data[slot.idx][6] = realCoach.displayName;
-      data[slot.idx][8] = now;
-      const ym = slot.date.slice(0, 7);
-      if (ym) transferredMonthsSet.add(ym);
-      getAffectedMonthsForDate(slot.date).forEach(m => allAffectedMonthsSet.add(m));
-    });
+    if (monthTempSlots.length > 0) {
+      monthTempSlots.forEach(slot => {
+        data[slot.idx][5] = realCoach.userId;
+        data[slot.idx][6] = realCoach.displayName;
+        data[slot.idx][8] = now;
+        getAffectedMonthsForDate(slot.date).forEach(m => allAffectedMonthsSet.add(m));
+      });
 
-    Array.from(transferredMonthsSet).forEach(ym => {
       const monthRows = [];
       for (let i = 1; i < data.length; i++) {
         if (data[i][1] !== groupId) continue;
-        if (formatDateCell(data[i][2]).slice(0, 7) !== ym) continue;
+        if (formatDateCell(data[i][2]).slice(0, 7) !== targetMonthStr) continue;
         monthRows.push(data[i].slice());
       }
-      replaceMonthScheduleRows(groupId, ym, monthRows);
-    });
-
-    deleteUserRow(groupId, cleanTempId);
-    invalidateUserCache(groupId, cleanTempId);
-
-    const todayYm = Utilities.formatDate(now, 'Asia/Taipei', 'yyyy-MM');
-    [shiftYearMonth(todayYm, -1), todayYm, shiftYearMonth(todayYm, 1)].forEach(m => allAffectedMonthsSet.add(m));
-    if (currentMonthStr) {
-      [shiftYearMonth(currentMonthStr, -1), currentMonthStr, shiftYearMonth(currentMonthStr, 1)].forEach(m => allAffectedMonthsSet.add(m));
+      replaceMonthScheduleRows(groupId, targetMonthStr, monthRows);
     }
-    const allAffectedMonths = Array.from(allAffectedMonthsSet);
 
-    invalidateMonthCache(groupId, todayYm, {
-      includeAdjacent: false,
+    // 掃描 Schedules（所有月份）計算該臨時教練是否仍有剩餘 BOOKED 課表；無殘留才刪除
+    let remainingCount = 0;
+    for (let i = 1; i < data.length; i++) {
+      const r = data[i];
+      if (r[1] === groupId && r[4] === 'BOOKED' && String(r[5] || '').trim() === cleanTempId) {
+        remainingCount++;
+      }
+    }
+
+    let deletedTempCoach = false;
+    if (remainingCount === 0) {
+      deleteUserRow(groupId, cleanTempId);
+      invalidateUserCache(groupId, cleanTempId);
+      deletedTempCoach = true;
+    }
+
+    const allAffectedMonths = Array.from(allAffectedMonthsSet);
+    invalidateMonthCache(groupId, targetMonthStr, {
+      includeAdjacent: true,
       months: allAffectedMonths,
       extraUserIds: [cleanRealId]
     });
 
     return {
       ok: true,
-      transferredCount: tempSlots.length,
+      monthStr: targetMonthStr,
+      transferredCount: monthTempSlots.length,
+      remainingCount: remainingCount,
+      deletedTempCoach: deletedTempCoach,
       tempCoachId: cleanTempId,
       realCoachId: cleanRealId,
       affectedMonths: allAffectedMonths,

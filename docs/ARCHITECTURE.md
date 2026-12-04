@@ -61,12 +61,12 @@
 | `getGroupMembers` (`apiGetGroupMembers`) | 讀取 | `groupId?` | `canManageMembers` | `apiGetGroupMembers` |
 | `batchUpdateGroupMembers` (`apiBatchUpdateGroupMembers`) | 寫入 | `updates[{userId, role, isGroupAdmin}]` | `canManageMembers` | `apiBatchUpdateGroupMembers` |
 | `syncGroupName` (`apiSyncGroupName`) | 寫入 | `groupId?` | `canSyncGroupInfo` | `apiSyncGroupName` |
-| `getTempCoaches` (`apiGetTempCoaches`) | 讀取 | `groupId?` | `canManageMembers` | `apiGetTempCoaches` |
+| `getTempCoaches` (`apiGetTempCoaches`) | 讀取 | `groupId?`, `monthStr?` | `canManageMembers` | `apiGetTempCoaches` |
 | `createTempCoach` (`apiCreateTempCoach`) | 寫入 | `displayName`, `emoji?`, `currentMonthStr?` | `canManageMembers` | `apiCreateTempCoach` |
 | `deleteTempCoach` (`apiDeleteTempCoach`) | 寫入 | `tempCoachId`, `currentMonthStr?` | `canManageMembers` | `apiDeleteTempCoach` |
 | `adminAssignSlot` (`apiAdminAssignSlot`) | 寫入 | `date`/`dateStr`, `hour`, `targetCoachId`（空值轉取消） | `canManageMembers` | `apiAdminAssignSlot` |
 | `adminUnassignSlot` (`apiAdminUnassignSlot`) | 寫入 | `date`/`dateStr`, `hour` | `canManageMembers` | `apiAdminUnassignSlot` |
-| `bindTempCoach` (`apiBindTempCoach`) | 寫入 | `tempCoachId`, `realCoachId`, `currentMonthStr?` | `canManageMembers` | `apiBindTempCoach` |
+| `bindTempCoach` (`apiBindTempCoach`) | 寫入 | `tempCoachId`, `realCoachId`, `monthStr?`（預設當月） | `canManageMembers` | `apiBindTempCoach` |
 | `runSelfTestsBatch` (`apiRunSelfTestsBatch`) | 診斷 | `start?`, `end?`, `softTimeoutMs?`（預設 90s） | `canUseTestTools`（拒回脫敏 `authDebug`） | `apiRunSelfTestsBatch` |
 
 ---
@@ -126,4 +126,4 @@
   - `isGroupAdmin === true`：`canManageMembers`、`canSyncGroupInfo`；群組至少須保留 1 位群管（`LAST_ADMIN_REQUIRED`）。
   - `isSystemAdmin`（`ADMIN_USER_IDS`）：跨群具 `canManageMembers`、`canSyncGroupInfo`、`canPreviewTrainerView`、`canResetGroupData`；於 `TEST_GROUP_ID` 另開 `canUseTestTools`（`/test` 工具列）。
 - **多群組與雙向撞課**：群組解析依序為「請求 `groupId` → 唯一群組 → `active_grp_{userId}` → `NEED_SELECT`」；開課、預約、改期、匯入、代排皆強制檢核跨群組 `BOOKED` 衝突（`CROSS_GROUP_CONFLICT`，禁止繞過）。
-- **臨時教練代表（`TEMP_COACH_*`）**：寫入 `Users`（`role='trainer'`、`is_group_admin=false`），排除於成員權限管理與懶遷移外；`pushMessages`／`replyMessages` fallback／`fetchGroupMemberName` 遇 `TEMP_COACH_*` 一律安全略過；`bindTempCoach` 穿透快取檢核同群＋跨群全部衝堂後轉移全部過去／未來課表並移除虛擬列。
+- **臨時教練代表（`TEMP_COACH_*`）**：寫入 `Users`（`role='trainer'`、`is_group_admin=false`），排除於成員權限管理與懶遷移外；`pushMessages`／`replyMessages` fallback／`fetchGroupMemberName` 遇 `TEMP_COACH_*` 一律安全略過；`bindTempCoach` 以 `monthStr` 按月合併轉移（保留真實教練既有課表、穿透快取僅檢核該月今天及未來同群＋跨群衝堂），待全期無殘留課表（`remainingCount === 0`）才移除虛擬列。
