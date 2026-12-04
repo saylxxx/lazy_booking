@@ -3,12 +3,15 @@
 // ==========================================
 const SELF_TEST_LOCK_KEY = 'self_tests_running_lock';
 const SELF_TEST_LOCK_TTL_SEC = 90;
+const SELF_TEST_DEFAULT_SOFT_TIMEOUT_MS = 45000;
 const SELF_TEST_TOTAL_COUNT = 37;
 const SELF_TEST_BATCHES = [
-  { id: 'batch_1', label: '核心排課、帳務與快取', start: 1, end: 12 },
-  { id: 'batch_2', label: '角色沙盒、RBAC 與備份', start: 13, end: 24 },
-  { id: 'batch_3', label: '跨群撞課與效能埋點', start: 25, end: 31 },
-  { id: 'batch_4', label: '臨時教練與管理者代排', start: 32, end: 37 }
+  { id: 'batch_1', label: '核心排課、上限與匯入', start: 1, end: 7 },
+  { id: 'batch_2', label: '帳務沖銷、多群與快取', start: 8, end: 12 },
+  { id: 'batch_3', label: '角色沙盒與虛擬替身', start: 13, end: 17 },
+  { id: 'batch_4', label: '群組登記、RBAC 與備份', start: 18, end: 24 },
+  { id: 'batch_5', label: '跨群撞課與效能埋點', start: 25, end: 31 },
+  { id: 'batch_6', label: '臨時教練與管理者代排', start: 32, end: 37 }
 ];
 
 function cleanupTestErrorLogs_(targetGroupIds) {
@@ -34,7 +37,14 @@ function runSelfTests(options) {
   const endId = (isFinite(rawEnd) && rawEnd >= 1)
     ? Math.max(startId, Math.min(SELF_TEST_TOTAL_COUNT, Math.floor(rawEnd)))
     : SELF_TEST_TOTAL_COUNT;
+  const rawSoftTimeout = Number(opts.softTimeoutMs);
+  const softTimeoutMs = (isFinite(rawSoftTimeout) && rawSoftTimeout > 0) ? Math.floor(rawSoftTimeout) : 0;
   const isFullRun = (startId === 1 && endId === SELF_TEST_TOTAL_COUNT);
+
+  let timedOut = false;
+  let stoppedBeforeId = null;
+  let preCleanupMs = 0;
+  let postCleanupMs = 0;
 
   // 隔離請求層級快取，避免經 handleCalendarApiPost 呼叫時干擾 Test 28/31 驗證
   if (typeof clearRequestCache === 'function') {
@@ -89,8 +99,18 @@ function runSelfTests(options) {
   }
 
   function runCase(id, name, fn) {
-    if (id > endId) return;
+    if (id > endId || timedOut) return;
     const isPrereq = id < startId;
+    if (softTimeoutMs > 0 && (Date.now() - startedAt) >= softTimeoutMs) {
+      timedOut = true;
+      stoppedBeforeId = id;
+      const timeoutLine = `⏱️ Soft timeout reached before Test ${id} (${Date.now() - startedAt}ms >= ${softTimeoutMs}ms)`;
+      Logger.log(timeoutLine);
+      if (typeof console !== 'undefined' && typeof console.log === 'function') {
+        console.log(timeoutLine);
+      }
+      return;
+    }
     const caseStart = Date.now();
     try {
       fn();
@@ -124,7 +144,7 @@ function runSelfTests(options) {
   }
 
   function hasOverlap_(suiteStart, suiteEnd) {
-    return !(suiteEnd < startId || suiteStart > endId);
+    return !timedOut && !(suiteEnd < startId || suiteStart > endId);
   }
 
   const touchedGroupIds = new Set();
@@ -134,6 +154,20 @@ function runSelfTests(options) {
       touchedGroupIds.add(gid);
       cleanupGroupData(gid);
     });
+  }
+
+  function runPreCleanup_(groupIds, extraFn) {
+    const t0 = Date.now();
+    markAndCleanGroups_(groupIds);
+    if (typeof extraFn === 'function') extraFn();
+    preCleanupMs += (Date.now() - t0);
+  }
+
+  function runPostCleanup_(groupIds, extraFn) {
+    const t0 = Date.now();
+    markAndCleanGroups_(groupIds);
+    if (typeof extraFn === 'function') extraFn();
+    postCleanupMs += (Date.now() - t0);
   }
 
   function snapshotMonthRows(gid, ym) {
@@ -151,12 +185,10 @@ function runSelfTests(options) {
 
   try {
     // ==========================================
-    // Suite 1（Test 1～12）：核心排課、帳務沖銷、多群組、局部寫入與月快取
+    // Suite 1A（Test 1～7）：核心排課、上限、改期與文字匯入預檢
     // ==========================================
-    if (hasOverlap_(1, 12)) {
-      markAndCleanGroups_([TEST_GID, TEST_GID_2]);
-      clearUserPreferredGroup(MULTI_UID);
-      clearUserPreferredGroup(NO_GRP_UID);
+    if (hasOverlap_(1, 7)) {
+      runPreCleanup_([TEST_GID]);
       try {
         ensureDefaultCourses(TEST_GID);
         upsertUser(TEST_GID, STU_ID, '測試學生', 'student', 'active', true, true);
@@ -233,6 +265,25 @@ function runSelfTests(options) {
       assert(dryBad.valid === false && dryBad.errors.length === 1, '7. 禁排時段應整批擋下');
       assert(dryBad.warnings.length === 1, '7. 應偵測到 11/5 10:00 教練變更警告');
     });
+      } finally {
+        runPostCleanup_([TEST_GID]);
+      }
+    }
+
+    // ==========================================
+    // Suite 1B（Test 8～12）：帳務沖銷、多群組、路由分流、局部寫入與月快取
+    // ==========================================
+    if (hasOverlap_(8, 12)) {
+      runPreCleanup_([TEST_GID, TEST_GID_2], () => {
+        clearUserPreferredGroup(MULTI_UID);
+        clearUserPreferredGroup(NO_GRP_UID);
+      });
+      try {
+        ensureDefaultCourses(TEST_GID);
+        upsertUser(TEST_GID, STU_ID, '測試學生', 'student', 'active', true, true);
+        upsertUser(TEST_GID, TR1_ID, '測試教練A', 'trainer', 'active', true, false);
+        upsertUser(TEST_GID, TR2_ID, '測試教練B', 'trainer', 'active', true, false);
+        upsertScheduleRow(TEST_GID, { date: '2026-11-01', hour: 10, status: 'OPEN' });
 
     // 測試 8：帳務通用池代扣與 VOID 沖銷還原
     runCase(8, '帳務通用池代扣與沖銷', () => {
@@ -399,9 +450,10 @@ function runSelfTests(options) {
       assert(q5.slots['2026-12-15_14'].deductedTxId === '', '12. 沖銷後重新查詢 deductedTxId 應清空');
     });
       } finally {
-        markAndCleanGroups_([TEST_GID, TEST_GID_2]);
-        clearUserPreferredGroup(MULTI_UID);
-        clearUserPreferredGroup(NO_GRP_UID);
+        runPostCleanup_([TEST_GID, TEST_GID_2], () => {
+          clearUserPreferredGroup(MULTI_UID);
+          clearUserPreferredGroup(NO_GRP_UID);
+        });
       }
     }
 
@@ -409,7 +461,7 @@ function runSelfTests(options) {
     // Suite 2（Test 13～17）：獨立虛擬群組沙盒測試（1 學生 + 2 教練）
     // ==========================================
     if (hasOverlap_(13, 17)) {
-      markAndCleanGroups_([SANDBOX_GID, SANDBOX_SOLO_GID]);
+      runPreCleanup_([SANDBOX_GID, SANDBOX_SOLO_GID]);
       try {
       ensureDefaultCourses(SANDBOX_GID);
       upsertUser(SANDBOX_GID, SIM_STU, '沙盒學生', 'student', 'active', true, false);
@@ -656,7 +708,7 @@ function runSelfTests(options) {
         cleanupGroupData(SANDBOX_SOLO_GID);
       }
       } finally {
-        markAndCleanGroups_([SANDBOX_GID, SANDBOX_SOLO_GID]);
+        runPostCleanup_([SANDBOX_GID, SANDBOX_SOLO_GID]);
       }
     }
 
@@ -664,7 +716,7 @@ function runSelfTests(options) {
     // Suite 3（Test 18～24）：群組登記、靜默入列、RBAC、多對多與 Backup
     // ==========================================
     if (hasOverlap_(18, 24)) {
-      markAndCleanGroups_([SANDBOX_REG_GID]);
+      runPreCleanup_([SANDBOX_REG_GID]);
       try {
       // 測試 18：群組登記流程測試（首次登記成功為 pending + isGroupAdmin，重複登記擋下）
       runCase(18, '群組登記流程與重複擋下', () => {
@@ -877,7 +929,7 @@ function runSelfTests(options) {
         assert(sanitizeBackupFileName_('   ') === 'sheet', '24. sanitizeBackupFileName_ 空白輸入應回退為 sheet');
       });
       } finally {
-        markAndCleanGroups_([SANDBOX_REG_GID]);
+        runPostCleanup_([SANDBOX_REG_GID]);
       }
     }
 
@@ -885,7 +937,7 @@ function runSelfTests(options) {
     // Suite 4（Test 25～31）：跨群組個人總課表、雙向嚴格防撞與 Task 08 快取／perf
     // ==========================================
     if (hasOverlap_(25, 31)) {
-      markAndCleanGroups_([SANDBOX_CROSS_G1, SANDBOX_CROSS_G2]);
+      runPreCleanup_([SANDBOX_CROSS_G1, SANDBOX_CROSS_G2]);
       try {
       ensureDefaultCourses(SANDBOX_CROSS_G1);
       ensureDefaultCourses(SANDBOX_CROSS_G2);
@@ -1242,7 +1294,7 @@ function runSelfTests(options) {
         assert(isRequestCacheActive() === false && isRequestPerfEnabled() === false, '31. perf 請求結束後必須重置請求快取與埋點上下文');
       });
       } finally {
-        markAndCleanGroups_([SANDBOX_CROSS_G1, SANDBOX_CROSS_G2]);
+        runPostCleanup_([SANDBOX_CROSS_G1, SANDBOX_CROSS_G2]);
       }
     }
 
@@ -1250,7 +1302,7 @@ function runSelfTests(options) {
     // Suite 5（Test 32～37）：Task 09 臨時教練管理、管理者代排／取消指派、綁定轉移與 LINE API 防呆
     // ==========================================
     if (hasOverlap_(32, 37)) {
-      markAndCleanGroups_([SANDBOX_TEMP_G1, SANDBOX_TEMP_G2]);
+      runPreCleanup_([SANDBOX_TEMP_G1, SANDBOX_TEMP_G2]);
       try {
       ensureDefaultCourses(SANDBOX_TEMP_G1);
       ensureDefaultCourses(SANDBOX_TEMP_G2);
@@ -1488,11 +1540,13 @@ function runSelfTests(options) {
         assert(carouselJson.indexOf('undefined') === -1, '37. LINE 排課輪播卡片不可包含 undefined');
       });
       } finally {
-        markAndCleanGroups_([SANDBOX_TEMP_G1, SANDBOX_TEMP_G2]);
+        runPostCleanup_([SANDBOX_TEMP_G1, SANDBOX_TEMP_G2]);
       }
     }
   } finally {
+    const logCleanStart = Date.now();
     cleanupTestErrorLogs_(Array.from(touchedGroupIds));
+    postCleanupMs += (Date.now() - logCleanStart);
     if (typeof clearRequestCache === 'function') {
       clearRequestCache();
     }
@@ -1504,7 +1558,7 @@ function runSelfTests(options) {
   const passed = results.filter(r => r.ok).length;
   const failedItems = results.filter(r => !r.ok);
   const failed = failedItems.length;
-  const ok = failed === 0 && total === expectedTotal;
+  const ok = !timedOut && failed === 0 && total === expectedTotal;
   const elapsedMs = Date.now() - startedAt;
   const elapsedSec = (elapsedMs / 1000).toFixed(1);
   const slowestTop3 = results
@@ -1518,20 +1572,20 @@ function runSelfTests(options) {
   const rangeTag = isFullRun ? '' : `（Test ${startId}～${endId}）`;
   const lines = [
     `🧪 後端自動化測試報告${rangeTag}`,
-    ok
-      ? `✅ 結果：${passed}/${total} 全部通過（總耗時 ${elapsedSec}s）`
-      : `❌ 結果：${passed}/${total} 通過，${failed} 項失敗（總耗時 ${elapsedSec}s）`
+    timedOut
+      ? `⏱️ 軟時限中止於 Test ${stoppedBeforeId}：已完成 ${passed}/${total}（預期 ${expectedTotal}，總耗時 ${elapsedSec}s）`
+      : (ok
+        ? `✅ 結果：${passed}/${total} 全部通過（總耗時 ${elapsedSec}s）`
+        : `❌ 結果：${passed}/${total} 通過，${failed} 項失敗（總耗時 ${elapsedSec}s）`)
   ];
 
   if (ok) {
     if (isFullRun) {
-      lines.push('• Test 1～10：核心排課、帳務沖銷與雙軌路由 PASS');
-      lines.push('• Test 11～12：局部範圍寫入與月度快取失效 PASS');
-      lines.push('• Test 13～15：多角色沙盒權限與搶課衝突 PASS');
-      lines.push('• Test 16～17：能力映射隔離、虛擬替身與雙鎖防呆 PASS');
+      lines.push('• Test 1～7：核心排課、上限、改期與文字匯入預檢 PASS');
+      lines.push('• Test 8～12：帳務沖銷、多群、局部寫入與月度快取失效 PASS');
+      lines.push('• Test 13～17：多角色沙盒權限、能力隔離與虛擬替身 PASS');
       lines.push('• Test 18～24：群組登記、靜默入列、RBAC 成員管理、防污染與 Backup PASS');
-      lines.push('• Test 25～27：跨群組個人總課表、雙向嚴格防撞與 myBusySlots 防污染 PASS');
-      lines.push('• Test 28～31：Task 08 Token exp、四重快取失效、寫入穿透與 perf 0 讀表 PASS');
+      lines.push('• Test 25～31：跨群總課表、雙向防撞、Task 08 快取失效與 perf 0 讀表 PASS');
       lines.push('• Test 32～37：Task 09 臨時教練管理、管理者代排／取消指派、綁定轉移與 LINE 防呆 PASS');
     } else {
       lines.push(`• 區間 Test ${startId}～${endId} 全數 PASS`);
@@ -1546,14 +1600,18 @@ function runSelfTests(options) {
       console.log(okLog);
     }
   } else {
-    lines.push('失敗項目：');
-    failedItems.forEach(item => {
-      lines.push(`• Test ${item.id}（${item.name}）：${item.error}`);
-    });
+    if (failedItems.length > 0) {
+      lines.push('失敗項目：');
+      failedItems.forEach(item => {
+        lines.push(`• Test ${item.id}（${item.name}）：${item.error}`);
+      });
+    }
     if (slowestText) {
       lines.push(`⏱️ 最慢前 3 項：${slowestText}`);
     }
-    const failLog = `⚠️ SELF-TESTS (${startId}..${endId}) COMPLETED WITH ${failed} FAILURE(S) in ${elapsedMs}ms.`;
+    const failLog = timedOut
+      ? `⏱️ SELF-TESTS (${startId}..${endId}) SOFT-TIMEOUT BEFORE TEST ${stoppedBeforeId} (${passed}/${total} done) in ${elapsedMs}ms.`
+      : `⚠️ SELF-TESTS (${startId}..${endId}) COMPLETED WITH ${failed} FAILURE(S) in ${elapsedMs}ms.`;
     Logger.log(failLog);
     if (typeof console !== 'undefined' && typeof console.log === 'function') {
       console.log(failLog);
@@ -1565,6 +1623,11 @@ function runSelfTests(options) {
 
   return {
     ok: ok,
+    partial: timedOut,
+    stoppedBeforeId: stoppedBeforeId,
+    preCleanupMs: preCleanupMs,
+    postCleanupMs: postCleanupMs,
+    softTimeoutMs: softTimeoutMs,
     passed: passed,
     failed: failed,
     total: total,
@@ -1581,18 +1644,29 @@ function runSelfTests(options) {
   };
 }
 
-function apiRunSelfTestsBatch(groupId, userId, start, end) {
+function apiRunSelfTestsBatch(groupId, userId, start, end, softTimeoutMs) {
   const grp = resolveCalendarApiGroup(userId, groupId);
   if (!grp.ok || grp.needSelectGroup) return grp;
   groupId = grp.groupId;
 
-  const user = requireActiveGroupMember(groupId, userId);
-  const auth = getUserCapabilitiesForGroup(groupId, user);
-  if (!auth.capabilities.canUseTestTools) {
+  const rawUser = getUser(groupId, userId);
+  const hasActiveMember = Boolean(rawUser && rawUser.status === 'active');
+  const role = (rawUser && rawUser.role) ? String(rawUser.role) : 'none';
+  const isSysAdmin = isSystemAdmin(userId);
+  const isTestGrp = isTestGroup(groupId);
+  const caps = resolveUserCapabilities(role, Boolean(rawUser && rawUser.isGroupAdmin), isSysAdmin, isTestGrp);
+
+  if (!hasActiveMember || !caps.canUseTestTools) {
     return {
       ok: false,
       errorCode: 'FORBIDDEN',
-      message: '僅限系統管理員於測試群組執行後端自測'
+      message: '僅限系統管理員於測試群組執行後端自測',
+      authDebug: {
+        isSysAdmin: Boolean(isSysAdmin),
+        isTestGrp: Boolean(isTestGrp),
+        hasActiveMember: Boolean(hasActiveMember),
+        role: role
+      }
     };
   }
 
@@ -1607,7 +1681,11 @@ function apiRunSelfTestsBatch(groupId, userId, start, end) {
 
   cache.put(SELF_TEST_LOCK_KEY, '1', SELF_TEST_LOCK_TTL_SEC);
   try {
-    const opts = {};
+    const opts = {
+      softTimeoutMs: (isFinite(Number(softTimeoutMs)) && Number(softTimeoutMs) > 0)
+        ? Number(softTimeoutMs)
+        : SELF_TEST_DEFAULT_SOFT_TIMEOUT_MS
+    };
     if (start !== undefined && start !== null && start !== '') opts.start = Number(start);
     if (end !== undefined && end !== null && end !== '') opts.end = Number(end);
     return runSelfTests(opts);

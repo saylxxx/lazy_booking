@@ -67,7 +67,7 @@
 | `adminAssignSlot` (`apiAdminAssignSlot`) | 寫入 | `date`/`dateStr`, `hour`, `targetCoachId`（空值轉取消） | `canManageMembers` | `apiAdminAssignSlot` |
 | `adminUnassignSlot` (`apiAdminUnassignSlot`) | 寫入 | `date`/`dateStr`, `hour` | `canManageMembers` | `apiAdminUnassignSlot` |
 | `bindTempCoach` (`apiBindTempCoach`) | 寫入 | `tempCoachId`, `realCoachId`, `currentMonthStr?` | `canManageMembers` | `apiBindTempCoach` |
-| `runSelfTestsBatch` (`apiRunSelfTestsBatch`) | 診斷 | `start?`, `end?` | `canUseTestTools` | `apiRunSelfTestsBatch` |
+| `runSelfTestsBatch` (`apiRunSelfTestsBatch`) | 診斷 | `start?`, `end?`, `softTimeoutMs?`（預設 45s） | `canUseTestTools`（拒回脫敏 `authDebug`） | `apiRunSelfTestsBatch` |
 
 ---
 

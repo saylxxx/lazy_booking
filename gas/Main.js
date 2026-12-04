@@ -344,7 +344,8 @@ function handleCalendarApiPost(payload) {
           resolvedGroupId,
           verifiedUserId,
           payload.start,
-          payload.end
+          payload.end,
+          payload.softTimeoutMs
         );
         break;
       default:
@@ -363,6 +364,7 @@ function handleCalendarApiPost(payload) {
       };
       if (data.conflictTarget) errResp.conflictTarget = data.conflictTarget;
       if (Array.isArray(data.conflicts)) errResp.conflicts = data.conflicts;
+      if (data.authDebug && typeof data.authDebug === 'object') errResp.authDebug = data.authDebug;
       return jsonResponse(attachPerfIfEnabled_(errResp, payload));
     }
 

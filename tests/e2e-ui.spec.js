@@ -1889,7 +1889,7 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await expect(page.locator('#viewOverview [data-slot-key="2026-12-10_10"]')).not.toContainText('臨時');
   });
 
-  test('Case 21：?perf=1 後端自測權限隔離、4 批自動全跑、僅測最新批次與首屏統計零污染', async ({ page }) => {
+  test('Case 21：?perf=1 後端自測權限隔離、6 批自動全跑、僅測最新批次與首屏統計零污染', async ({ page }) => {
     await setupMockLiffAndConfig(page);
 
     const MOCK_TEST_ADMIN = {
@@ -1935,6 +1935,10 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
         // 刻意夾帶干擾 _perf，驗證前端 skipPerfTrack 不會污染首屏統計
         const body = wrapApiSuccess({
           ok: true,
+          partial: false,
+          stoppedBeforeId: null,
+          preCleanupMs: 12,
+          postCleanupMs: 18,
           passed: items.length,
           failed: 0,
           total: items.length,
@@ -1975,21 +1979,24 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await page.click('#btnRunAllSelfTests');
     await expect(page.locator('#perfSelfTestStatus')).toContainText('全部通過：37/37', { timeout: 5000 });
 
-    // 驗證依序呼叫 4 批且都不帶 perf: true
+    // 驗證依序呼叫 6 批且都不帶 perf: true
     expect(batchReqs.map(r => [r.start, r.end])).toEqual([
-      [1, 12],
-      [13, 24],
+      [1, 7],
+      [8, 12],
+      [13, 17],
+      [18, 24],
       [25, 31],
       [32, 37]
     ]);
     batchReqs.forEach(r => expect(r.perf).toBeUndefined());
 
-    // 驗證首屏效能統計完全不受自測污染
+    // 驗證首屏效能統計完全不受自測污染，且報告含 preCleanupMs / postCleanupMs
     await expect(page.locator('#perfSheetReads')).toContainText('0 次試算表讀取');
     const mdReport = await page.locator('#perfReportTextarea').inputValue();
     expect(mdReport).toContain('serverTotalMs：42 ms');
     expect(mdReport).toContain('#### Backend Self-Tests');
     expect(mdReport).toContain('通過題數：37/37');
+    expect(mdReport).toContain('preCleanupMs=12 ms, postCleanupMs=18 ms');
     expect(mdReport).toContain('最慢前 3 項：Test 37');
     expect(mdReport).not.toContain('9999');
     // 隱私邊界驗證
@@ -1999,14 +2006,14 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     expect(mdReport).not.toContain(MOCK_TEST_ADMIN.displayName);
     expect(mdReport).not.toContain('MOCK_ID_TOKEN_E2E');
 
-    // 3. 點擊「僅測最新批次 (32～37)」僅發送 Batch 4
+    // 3. 點擊「僅測最新批次 (32～37)」僅發送 Batch 6
     batchReqs.length = 0;
     await page.click('#btnRunLatestSelfTests');
     await expect(page.locator('#perfSelfTestStatus')).toContainText('全部通過：6/6', { timeout: 5000 });
     expect(batchReqs.map(r => [r.start, r.end])).toEqual([[32, 37]]);
   });
 
-  test('Case 22：?perf=1 分批自測異常策略 — 單批錯誤繼續下一批；TEST_BUSY 立即中斷', async ({ page }) => {
+  test('Case 22：?perf=1 分批自測異常策略 — partial 軟時限中止、單批錯誤繼續下一批；FORBIDDEN (authDebug) 與 TEST_BUSY 立即中斷', async ({ page }) => {
     await setupMockLiffAndConfig(page);
 
     const MOCK_TEST_ADMIN = {
@@ -2046,8 +2053,51 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
           });
           return;
         }
-        // Scenario A: Batch 2 HTTP 500 異常，Batch 3 含 1 題失敗，其餘通過
-        if (req.start === 13) {
+        if (mode === 'forbidden') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json; charset=utf-8',
+            body: JSON.stringify({
+              ok: false,
+              errorCode: 'FORBIDDEN',
+              message: '僅限系統管理員於測試群組執行後端自測',
+              authDebug: {
+                isSysAdmin: false,
+                isTestGrp: true,
+                hasActiveMember: true,
+                role: 'student'
+              }
+            })
+          });
+          return;
+        }
+        // Scenario A: Batch 1 觸發 softTimeout partial 中止，Batch 2 HTTP 500 異常，Batch 5 含 1 題失敗，其餘通過
+        if (req.start === 1) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json; charset=utf-8',
+            body: JSON.stringify(wrapApiSuccess({
+              ok: false,
+              partial: true,
+              stoppedBeforeId: 4,
+              preCleanupMs: 420,
+              postCleanupMs: 380,
+              passed: 3,
+              failed: 0,
+              total: 3,
+              start: 1,
+              end: 7,
+              elapsedMs: 45120,
+              results: [
+                { id: 1, name: '開放時段', ok: true, error: '', durationMs: 12000 },
+                { id: 2, name: '搶課防超賣', ok: true, error: '', durationMs: 15000 },
+                { id: 3, name: '一鍵復原', ok: true, error: '', durationMs: 17000 }
+              ]
+            }))
+          });
+          return;
+        }
+        if (req.start === 8) {
           await route.fulfill({ status: 500, contentType: 'text/plain', body: 'Server Error' });
           return;
         }
@@ -2057,6 +2107,10 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
             contentType: 'application/json; charset=utf-8',
             body: JSON.stringify(wrapApiSuccess({
               ok: false,
+              partial: false,
+              stoppedBeforeId: null,
+              preCleanupMs: 50,
+              postCleanupMs: 60,
               passed: 1,
               failed: 1,
               total: 2,
@@ -2076,6 +2130,10 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
           contentType: 'application/json; charset=utf-8',
           body: JSON.stringify(wrapApiSuccess({
             ok: true,
+            partial: false,
+            stoppedBeforeId: null,
+            preCleanupMs: 15,
+            postCleanupMs: 20,
             passed: 1,
             failed: 0,
             total: 1,
@@ -2098,20 +2156,34 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     await expect(page.locator('#loading')).toBeHidden();
     await page.click('#perfFab');
 
-    // Scenario A：Batch 2 伺服器異常 -> 標記異常並繼續跑完 Batch 3 & Batch 4
+    // Scenario A：Batch 1 partial 軟時限中止 + Batch 2 HTTP 500 -> 皆記錄並繼續跑完其餘批次
     await page.click('#btnRunAllSelfTests');
-    await expect(page.locator('#perfSelfTestStatus')).toContainText('1 題失敗，1 批異常', { timeout: 5000 });
-    expect(calledBatches).toEqual([[1, 12], [13, 24], [25, 31], [32, 37]]);
+    await expect(page.locator('#perfSelfTestStatus')).toContainText('1 題失敗，2 批異常', { timeout: 5000 });
+    expect(calledBatches).toEqual([[1, 7], [8, 12], [13, 17], [18, 24], [25, 31], [32, 37]]);
     const mdPartial = await page.locator('#perfReportTextarea').inputValue();
+    expect(mdPartial).toContain('軟時限中止於 Test 4');
+    expect(mdPartial).toContain('preCleanupMs=420 ms, postCleanupMs=380 ms');
+    expect(mdPartial).toContain('已完成題目耗時：Test 1 (PASS, 12000 ms)、Test 2 (PASS, 15000 ms)、Test 3 (PASS, 17000 ms)');
     expect(mdPartial).toContain('ERROR');
     expect(mdPartial).toContain('Test 26 (撞課驗證): 模擬斷言失敗');
 
-    // Scenario B：Batch 1 回傳 TEST_BUSY -> 立即中斷不送後續批次
+    // Scenario B：FORBIDDEN 回傳脫敏 authDebug -> 立即中斷並將 authDebug 寫入報告且不含個資
+    mode = 'forbidden';
+    calledBatches.length = 0;
+    await page.click('#btnRunAllSelfTests');
+    await expect(page.locator('#perfSelfTestStatus')).toContainText('已中斷：僅限系統管理員於測試群組執行後端自測', { timeout: 5000 });
+    expect(calledBatches).toEqual([[1, 7]]);
+    const mdForbidden = await page.locator('#perfReportTextarea').inputValue();
+    expect(mdForbidden).toContain('[authDebug: isSysAdmin=false, isTestGrp=true, hasActiveMember=true, role=student]');
+    expect(mdForbidden).not.toContain(MOCK_TEST_ADMIN.userId);
+    expect(mdForbidden).not.toContain(MOCK_GROUP_ID);
+
+    // Scenario C：Batch 1 回傳 TEST_BUSY -> 立即中斷不送後續批次
     mode = 'busy';
     calledBatches.length = 0;
     await page.click('#btnRunAllSelfTests');
     await expect(page.locator('#perfSelfTestStatus')).toContainText('已中斷：後端自測正在執行中', { timeout: 5000 });
-    expect(calledBatches).toEqual([[1, 12]]);
+    expect(calledBatches).toEqual([[1, 7]]);
     await expect(page.locator('#toastEl')).toContainText('後端自測正在執行中');
   });
 });

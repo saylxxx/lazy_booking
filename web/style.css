@@ -1765,6 +1765,11 @@ textarea.io-box {
   color: #991B1B;
 }
 
+.perf-st-badge.warn {
+  background: #FEF3C7;
+  color: #92400E;
+}
+
 .perf-st-cases {
   margin-top: 6px;
   padding-top: 5px;
