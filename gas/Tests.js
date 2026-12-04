@@ -10,6 +10,8 @@ function runSelfTests() {
   const SANDBOX_REG_GID = '__E2E_SANDBOX_RBAC__';
   const SANDBOX_CROSS_G1 = '__E2E_SANDBOX_CROSS_1__';
   const SANDBOX_CROSS_G2 = '__E2E_SANDBOX_CROSS_2__';
+  const SANDBOX_TEMP_G1 = '__E2E_SANDBOX_TEMP_1__';
+  const SANDBOX_TEMP_G2 = '__E2E_SANDBOX_TEMP_2__';
   const STU_ID = 'U_TEST_STU';
   const TR1_ID = 'U_TEST_TR1';
   const TR2_ID = 'U_TEST_TR2';
@@ -28,6 +30,10 @@ function runSelfTests() {
   const CROSS_STU_B = '__SIM_CROSS_STU_B__';
   const CROSS_TR_1 = '__SIM_CROSS_TR1__';
   const CROSS_TR_2 = '__SIM_CROSS_TR2__';
+  const TEMP_ADMIN_STU = '__SIM_TEMP_ADMIN__';
+  const TEMP_REG_STU = '__SIM_TEMP_REG_STU__';
+  const TEMP_REAL_COACH = '__SIM_TEMP_REAL_COACH__';
+  const TEMP_OTHER_STU = '__SIM_TEMP_OTHER_STU__';
 
   const results = [];
 
@@ -77,6 +83,8 @@ function runSelfTests() {
   cleanupGroupData(SANDBOX_REG_GID);
   cleanupGroupData(SANDBOX_CROSS_G1);
   cleanupGroupData(SANDBOX_CROSS_G2);
+  cleanupGroupData(SANDBOX_TEMP_G1);
+  cleanupGroupData(SANDBOX_TEMP_G2);
   clearUserPreferredGroup(MULTI_UID);
   clearUserPreferredGroup(NO_GRP_UID);
 
@@ -1157,6 +1165,250 @@ function runSelfTests() {
       cleanupGroupData(SANDBOX_CROSS_G1);
       cleanupGroupData(SANDBOX_CROSS_G2);
     }
+
+    // ==========================================
+    // Task 09 新增沙盒測試（Test 32～37：臨時教練管理、管理者代排／取消指派、綁定轉移與 LINE API 防呆）
+    // ==========================================
+    try {
+      ensureDefaultCourses(SANDBOX_TEMP_G1);
+      ensureDefaultCourses(SANDBOX_TEMP_G2);
+      upsertUser(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', 'student', 'active', true, true);
+      upsertUser(SANDBOX_TEMP_G1, TEMP_REG_STU, '臨時測一般學生', 'student', 'active', true, false);
+      upsertUser(SANDBOX_TEMP_G1, TEMP_REAL_COACH, '真實教練小明', 'trainer', 'active', true, false);
+      apiSaveMyEmoji(SANDBOX_TEMP_G1, TEMP_REAL_COACH, '真實教練小明', '🐯', '2026-12');
+
+      upsertUser(SANDBOX_TEMP_G2, TEMP_OTHER_STU, '他群學生', 'student', 'active', true, true);
+      upsertUser(SANDBOX_TEMP_G2, TEMP_REAL_COACH, '真實教練小明', 'trainer', 'active', true, false);
+
+      let tempCoachIdA = '';
+      let tempCoachIdB = '';
+
+      // 測試 32：createTempCoach 權限攔截、建立虛擬教練、Emoji 防重／預設池與成員隔離
+      runCase(32, 'createTempCoach 建立、權限攔截與成員隔離', () => {
+        const denyStu = apiCreateTempCoach(SANDBOX_TEMP_G1, TEMP_REG_STU, '未授權教練', '🦁', '2026-12');
+        assert(denyStu && denyStu.ok === false && denyStu.errorCode === 'FORBIDDEN', '32. 一般非群管學生呼叫 createTempCoach 必須回傳 FORBIDDEN');
+        const denyCoach = apiCreateTempCoach(SANDBOX_TEMP_G1, TEMP_REAL_COACH, '未授權教練', '🦁', '2026-12');
+        assert(denyCoach && denyCoach.ok === false && denyCoach.errorCode === 'FORBIDDEN', '32. 一般非群管教練呼叫 createTempCoach 必須回傳 FORBIDDEN');
+
+        // 先建立月快取，再驗證建立臨時教練會清除 cal_month_* 並即時反映新教練
+        apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', '2026-12', false);
+        assert(getCachedMonthPayload(SANDBOX_TEMP_G1, '2026-12') !== null, '32. 應先建立 2026-12 月快取');
+
+        const dupEmoji = apiCreateTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '重複符號教練', '🐯', '2026-12');
+        assert(dupEmoji && dupEmoji.ok === false && dupEmoji.errorCode === 'EMOJI_CONFLICT', '32. 使用已被佔用的 Emoji 應回傳 EMOJI_CONFLICT');
+
+        const createdA = apiCreateTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時重訓阿強', '🦁', '2026-12');
+        assert(createdA && createdA.ok === true && createdA.coach && isTempCoachId(createdA.coach.userId), '32. 建立臨時教練應回傳 TEMP_COACH_ 前綴 ID');
+        assert(createdA.coach.role === 'trainer' && createdA.coach.isTemp === true && createdA.coach.emoji === '🦁', '32. 臨時教練角色應為 trainer 且具 isTemp: true');
+        assert(getCachedMonthPayload(SANDBOX_TEMP_G1, '2026-12') === null, '32. createTempCoach 後應清除 cal_month_* 快取');
+        tempCoachIdA = createdA.coach.userId;
+
+        const createdB = apiCreateTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時拳擊阿美', '', '2026-12');
+        assert(createdB && createdB.ok === true && createdB.coach && Boolean(createdB.coach.emoji), '32. 未填 Emoji 時應自動從預設池挑選可用符號');
+        tempCoachIdB = createdB.coach.userId;
+
+        // 確認「👥 成員」列表排除臨時教練，但 apiGetMonthData.trainers 與 apiGetTempCoaches 正確包含
+        const membersList = formatGroupMembersList(SANDBOX_TEMP_G1);
+        assert(!membersList.some(m => isTempCoachId(m.userId)), '32. formatGroupMembersList 必須排除 TEMP_COACH_');
+
+        const monthAfter = apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', '2026-12', false);
+        assert(monthAfter.trainers.some(t => t.userId === tempCoachIdA && t.isTemp === true), '32. apiGetMonthData.trainers 應包含臨時教練並標記 isTemp: true');
+
+        const tempListRes = apiGetTempCoaches(SANDBOX_TEMP_G1, TEMP_ADMIN_STU);
+        assert(tempListRes.ok === true && tempListRes.tempCoaches.length === 2 && tempListRes.realCoaches.length === 1, '32. apiGetTempCoaches 應回傳 2 位臨時與 1 位真實教練');
+      });
+
+      // 測試 33：deleteTempCoach 無課表可刪、有課表拒絕刪除與清快取
+      runCase(33, 'deleteTempCoach 無課表刪除與有課表防呆', () => {
+        const denyDel = apiDeleteTempCoach(SANDBOX_TEMP_G1, TEMP_REG_STU, tempCoachIdB, '2026-12');
+        assert(denyDel && denyDel.ok === false && denyDel.errorCode === 'FORBIDDEN', '33. 非管理者呼叫 deleteTempCoach 必須回傳 FORBIDDEN');
+
+        // 刪除無課表的臨時教練 B
+        apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', '2026-12', false);
+        const delOk = apiDeleteTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, tempCoachIdB, '2026-12');
+        assert(delOk && delOk.ok === true && delOk.deletedCoachId === tempCoachIdB, '33. 無課表臨時教練應可刪除');
+        assert(getUser(SANDBOX_TEMP_G1, tempCoachIdB, { bypassCache: true }) === null, '33. 刪除後 Users 表不應再存在該臨時教練');
+        assert(getCachedMonthPayload(SANDBOX_TEMP_G1, '2026-12') === null, '33. deleteTempCoach 後應清除 cal_month_* 快取');
+
+        // 幫臨時教練 A 建立一筆排課，驗證刪除被拒
+        apiSaveStudentMonthChanges(
+          SANDBOX_TEMP_G1,
+          TEMP_ADMIN_STU,
+          '2026-12',
+          { '2026-12-06': 2 },
+          1,
+          [
+            { date: '2026-12-08', hour: 10, status: 'OPEN' },
+            { date: '2026-12-08', hour: 11, status: 'OPEN' },
+            { date: '2026-12-09', hour: 10, status: 'OPEN' },
+            { date: '2026-12-10', hour: 10, status: 'OPEN' },
+            { date: '2026-12-11', hour: 10, status: 'OPEN' }
+          ],
+          false,
+          true
+        );
+        const assignForDel = apiAdminAssignSlot(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '2026-12', '2026-12-08', 10, tempCoachIdA);
+        assert(assignForDel && assignForDel.ok === true, '33. 指派臨時教練 A 至 12/08 10:00 應成功');
+
+        const delBlocked = apiDeleteTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, tempCoachIdA, '2026-12');
+        assert(delBlocked && delBlocked.ok === false && delBlocked.errorCode === 'TEMP_COACH_HAS_SCHEDULES', '33. 名下仍有課表時必須拒絕刪除並回傳 TEMP_COACH_HAS_SCHEDULES');
+        assert(getUser(SANDBOX_TEMP_G1, tempCoachIdA, { bypassCache: true }) !== null, '33. 被拒絕刪除後該臨時教練須完整保留');
+      });
+
+      // 測試 34：adminAssignSlot 代排真實／臨時教練、未開放／日週上限／跨群衝堂與權限檢核
+      runCase(34, 'adminAssignSlot 代排與上限／跨群衝堂檢核', () => {
+        const denyAssign = apiAdminAssignSlot(SANDBOX_TEMP_G1, TEMP_REG_STU, '2026-12', '2026-12-09', 10, tempCoachIdA);
+        assert(denyAssign && denyAssign.ok === false && denyAssign.errorCode === 'FORBIDDEN', '34. 非管理者不可呼叫 adminAssignSlot');
+
+        // 不可指派至學生未開放時段
+        const notOpenRes = apiAdminAssignSlot(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '2026-12', '2026-12-08', 19, tempCoachIdA);
+        assert(notOpenRes && notOpenRes.ok === false && notOpenRes.errorCode === 'SLOT_CONFLICT', '34. 學生未開放時段必須拒絕指派');
+
+        // 單日上限攔截（12/08 已達 1 堂上限，11:00 必須擋下）
+        const dailyLimitRes = apiAdminAssignSlot(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '2026-12', '2026-12-08', 11, TEMP_REAL_COACH);
+        assert(dailyLimitRes && dailyLimitRes.ok === false && dailyLimitRes.errorCode === 'LIMIT_EXCEEDED', '34. 超過單日上限必須回傳 LIMIT_EXCEEDED');
+
+        // 真實教練跨群衝堂攔截：先在 G2 讓真實教練 12/09 10:00 BOOKED
+        upsertScheduleRow(SANDBOX_TEMP_G2, {
+          date: '2026-12-09',
+          hour: 10,
+          status: 'BOOKED',
+          trainerId: TEMP_REAL_COACH,
+          trainerName: '真實教練小明',
+          studentIds: TEMP_OTHER_STU
+        });
+        const crossBlocked = apiAdminAssignSlot(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '2026-12', '2026-12-09', 10, TEMP_REAL_COACH);
+        assert(
+          crossBlocked && crossBlocked.ok === false &&
+          crossBlocked.errorCode === 'CROSS_GROUP_CONFLICT' &&
+          crossBlocked.conflictTarget === 'trainer',
+          '34. 真實教練他群同時段有課必須回傳 CROSS_GROUP_CONFLICT'
+        );
+
+        // 正常指派真實教練至無衝堂時段 12/10 10:00（同週第 2 堂）
+        const cache = CacheService.getScriptCache();
+        apiGetMonthData(SANDBOX_TEMP_G1, TEMP_REAL_COACH, '真實教練小明', '2026-12', false);
+        const realAssignOk = apiAdminAssignSlot(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '2026-12', '2026-12-10', 10, TEMP_REAL_COACH);
+        assert(realAssignOk && realAssignOk.ok === true && realAssignOk.updatedSlots[0].trainerId === TEMP_REAL_COACH, '34. 指派真實教練至無衝堂時段應成功');
+        assert(getCachedMonthPayload(SANDBOX_TEMP_G1, '2026-12') === null, '34. adminAssignSlot 後應清除月快取');
+        assert(cache.get(getBusyCacheKey(TEMP_REAL_COACH, '2026-12')) === null, '34. adminAssignSlot 後應清除目標真實教練 busy_* 快取');
+
+        // 每週上限攔截（該週上限 2 堂已滿，12/11 10:00 必須擋下）
+        const weeklyLimitRes = apiAdminAssignSlot(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '2026-12', '2026-12-11', 10, tempCoachIdA);
+        assert(weeklyLimitRes && weeklyLimitRes.ok === false && weeklyLimitRes.errorCode === 'LIMIT_EXCEEDED', '34. 超過每週上限必須回傳 LIMIT_EXCEEDED');
+      });
+
+      // 測試 35：管理者取消指派（含已扣課防呆與清快取）
+      runCase(35, '管理者取消指派退回 OPEN、已扣課防呆與清快取', () => {
+        const denyUnassign = apiAdminUnassignSlot(SANDBOX_TEMP_G1, TEMP_REG_STU, '2026-12', '2026-12-08', 10);
+        assert(denyUnassign && denyUnassign.ok === false && denyUnassign.errorCode === 'FORBIDDEN', '35. 非管理者呼叫 adminUnassignSlot 必須回傳 FORBIDDEN');
+
+        // 已扣課時段禁止取消指派
+        const beforeDeduct = apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', '2026-12', false);
+        const schedIdReal = beforeDeduct.slots['2026-12-10_10'].scheduleId;
+        markScheduleDeducted(SANDBOX_TEMP_G1, schedIdReal, 'TX_TEMP_DEDUCT_35');
+        const deductedBlock = apiAdminUnassignSlot(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '2026-12', '2026-12-10', 10);
+        assert(deductedBlock && deductedBlock.ok === false && deductedBlock.errorCode === 'SLOT_ALREADY_DEDUCTED', '35. 已扣課時段必須拒絕取消指派');
+        clearScheduleDeductedByTx(SANDBOX_TEMP_G1, 'TX_TEMP_DEDUCT_35');
+
+        // 透過 adminAssignSlot(..., '') 取消真實教練指派並檢查快取清除
+        const cache = CacheService.getScriptCache();
+        apiGetMonthData(SANDBOX_TEMP_G1, TEMP_REAL_COACH, '真實教練小明', '2026-12', false);
+        const unassignReal = apiAdminAssignSlot(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '2026-12', '2026-12-10', 10, '');
+        assert(unassignReal && unassignReal.ok === true && unassignReal.updatedSlots[0].status === 'OPEN', '35. adminAssignSlot 帶空 targetCoachId 應退回 OPEN');
+        assert(getCachedMonthPayload(SANDBOX_TEMP_G1, '2026-12') === null, '35. 取消指派後應清除月快取');
+        assert(cache.get(getBusyCacheKey(TEMP_REAL_COACH, '2026-12')) === null, '35. 取消指派後應清除原真實教練 busy_* 快取');
+
+        // 透過 adminUnassignSlot 取消臨時教練指派（退回 OPEN，不可刪除原開放列）
+        const unassignTemp = apiAdminUnassignSlot(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '2026-12', '2026-12-08', 10);
+        assert(unassignTemp && unassignTemp.ok === true && unassignTemp.updatedSlots[0].status === 'OPEN', '35. adminUnassignSlot 取消臨時教練應退回 OPEN');
+        const afterUnassign = apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', '2026-12', false);
+        assert(afterUnassign.slots['2026-12-08_10'] && afterUnassign.slots['2026-12-08_10'].status === 'OPEN' && afterUnassign.slots['2026-12-08_10'].trainerId === '', '35. 取消後應保留學生原本的開放時段且清空教練資訊');
+      });
+
+      // 測試 36：bindTempCoach 過去與未來全部課表轉移、跨群衝堂中斷與多月快取失效
+      runCase(36, 'bindTempCoach 跨月全轉移、衝堂中斷與快取失效', () => {
+        // 幫臨時教練 A 安排過去月份（2026-10-15 10:00）與未來月份（2027-02-20 14:00）各 1 堂
+        upsertScheduleRow(SANDBOX_TEMP_G1, {
+          date: '2026-10-15',
+          hour: 10,
+          status: 'BOOKED',
+          trainerId: tempCoachIdA,
+          trainerName: '臨時重訓阿強',
+          studentIds: TEMP_ADMIN_STU
+        });
+        upsertScheduleRow(SANDBOX_TEMP_G1, {
+          date: '2027-02-20',
+          hour: 14,
+          status: 'BOOKED',
+          trainerId: tempCoachIdA,
+          trainerName: '臨時重訓阿強',
+          studentIds: TEMP_ADMIN_STU
+        });
+
+        // 情境 A：真實教練在他群於 2027-02-20 14:00 已有課 -> 綁定必須中斷並回傳 conflicts
+        upsertScheduleRow(SANDBOX_TEMP_G2, {
+          date: '2027-02-20',
+          hour: 14,
+          status: 'BOOKED',
+          trainerId: TEMP_REAL_COACH,
+          trainerName: '真實教練小明',
+          studentIds: TEMP_OTHER_STU
+        });
+        const bindConflict = apiBindTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, tempCoachIdA, TEMP_REAL_COACH, '2026-12');
+        assert(
+          bindConflict && bindConflict.ok === false &&
+          bindConflict.errorCode === 'BIND_CONFLICT' &&
+          Array.isArray(bindConflict.conflicts) && bindConflict.conflicts.length === 1 &&
+          bindConflict.conflicts[0].date === '2027-02-20' && bindConflict.conflicts[0].hour === 14,
+          '36. 真實教練跨群衝堂時必須中斷綁定並回傳衝堂時段清單'
+        );
+        assert(getUser(SANDBOX_TEMP_G1, tempCoachIdA, { bypassCache: true }) !== null, '36. 綁定中斷後臨時教練不可被刪除');
+        const octUnchanged = apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', '2026-10', false);
+        assert(octUnchanged.slots['2026-10-15_10'].trainerId === tempCoachIdA, '36. 綁定中斷時不可產生部分轉移');
+
+        // 情境 B：移除他群衝堂，預熱過去／未來月與 busy 快取後執行綁定轉移
+        replaceMonthScheduleRows(SANDBOX_TEMP_G2, '2027-02', []);
+        const cache = CacheService.getScriptCache();
+        apiGetMonthData(SANDBOX_TEMP_G1, TEMP_REAL_COACH, '真實教練小明', '2026-10', false);
+        apiGetMonthData(SANDBOX_TEMP_G1, TEMP_REAL_COACH, '真實教練小明', '2027-02', false);
+
+        const bindOk = apiBindTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, tempCoachIdA, TEMP_REAL_COACH, '2026-12');
+        assert(bindOk && bindOk.ok === true && bindOk.transferredCount === 2, '36. 無衝堂綁定應成功轉移過去與未來共 2 堂課表');
+        assert(getUser(SANDBOX_TEMP_G1, tempCoachIdA, { bypassCache: true }) === null, '36. 綁定完成後臨時教練應自 Users 表移除');
+        assert(getCachedMonthPayload(SANDBOX_TEMP_G1, '2026-10') === null && getCachedMonthPayload(SANDBOX_TEMP_G1, '2027-02') === null, '36. 綁定完成後所有受影響月快取應失效');
+        assert(cache.get(getBusyCacheKey(TEMP_REAL_COACH, '2026-10')) === null && cache.get(getBusyCacheKey(TEMP_REAL_COACH, '2027-02')) === null, '36. 綁定完成後應清除真實教練受影響月份 busy_* 快取');
+
+        const octAfter = apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', '2026-10', false);
+        const febAfter = apiGetMonthData(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '臨時測群管學生', '2027-02', false);
+        assert(octAfter.slots['2026-10-15_10'].trainerId === TEMP_REAL_COACH && octAfter.slots['2026-10-15_10'].trainerName === '真實教練小明', '36. 過去月份課表應已轉移並更新 trainer_name');
+        assert(febAfter.slots['2027-02-20_14'].trainerId === TEMP_REAL_COACH && febAfter.slots['2027-02-20_14'].trainerName === '真實教練小明', '36. 未來月份課表應已轉移並更新 trainer_name');
+      });
+
+      // 測試 37：TEMP_COACH_ LINE API 底層防呆隔離與下游匯出／Flex 卡片相容
+      runCase(37, 'TEMP_COACH_ LINE API 防呆與下游匯出相容', () => {
+        const fakeTempId = 'TEMP_COACH_999999999_TEST';
+        assert(isTempCoachId(fakeTempId) === true && isTempCoachId(TEMP_REAL_COACH) === false, '37. isTempCoachId 判斷不符規格');
+        assert(fetchGroupMemberName(SANDBOX_TEMP_G1, fakeTempId) === '臨時教練', '37. fetchGroupMemberName 遇 TEMP_COACH_ 應安全略過不呼叫 LINE API');
+        // pushMessages 遇 TEMP_COACH_ 必須安全略過不拋錯且不發送請求
+        pushMessages(fakeTempId, [{ type: 'text', text: 'should be skipped' }]);
+
+        const c37 = apiCreateTempCoach(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '匯出驗收臨教', '🦊', '2026-12');
+        assert(c37 && c37.ok === true, '37. 建立驗收臨時教練應成功');
+        const assign37 = apiAdminAssignSlot(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '2026-12', '2026-12-08', 10, c37.coach.userId);
+        assert(assign37 && assign37.ok === true, '37. 指派臨時教練應成功');
+
+        const exp37 = apiGetExportText(SANDBOX_TEMP_G1, TEMP_ADMIN_STU, '2026-12');
+        assert(exp37.ok === true && exp37.exportTextBookedOnly.indexOf('🦊') !== -1 && exp37.exportTextBookedOnly.indexOf('undefined') === -1, '37. 純文字課表匯出應正確顯示臨時教練 Emoji 且無 undefined');
+
+        const carousel37 = buildScheduleOverviewCarousel(SANDBOX_TEMP_G1, TEMP_ADMIN_STU);
+        const carouselJson = JSON.stringify(carousel37);
+        assert(carouselJson.indexOf('undefined') === -1, '37. LINE 排課輪播卡片不可包含 undefined');
+      });
+    } finally {
+      cleanupGroupData(SANDBOX_TEMP_G1);
+      cleanupGroupData(SANDBOX_TEMP_G2);
+    }
   } finally {
     cleanupGroupData(TEST_GID);
     cleanupGroupData(TEST_GID_2);
@@ -1165,12 +1417,14 @@ function runSelfTests() {
     cleanupGroupData(SANDBOX_REG_GID);
     cleanupGroupData(SANDBOX_CROSS_G1);
     cleanupGroupData(SANDBOX_CROSS_G2);
+    cleanupGroupData(SANDBOX_TEMP_G1);
+    cleanupGroupData(SANDBOX_TEMP_G2);
     clearUserPreferredGroup(MULTI_UID);
     clearUserPreferredGroup(NO_GRP_UID);
     const logSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.LOGS);
     if (logSheet) {
       const lData = logSheet.getDataRange().getValues();
-      const targetGroupIds = [TEST_GID, TEST_GID_2, SANDBOX_GID, SANDBOX_SOLO_GID, SANDBOX_REG_GID, SANDBOX_CROSS_G1, SANDBOX_CROSS_G2];
+      const targetGroupIds = [TEST_GID, TEST_GID_2, SANDBOX_GID, SANDBOX_SOLO_GID, SANDBOX_REG_GID, SANDBOX_CROSS_G1, SANDBOX_CROSS_G2, SANDBOX_TEMP_G1, SANDBOX_TEMP_G2];
       for (let i = lData.length - 1; i >= 1; i--) {
         if (targetGroupIds.includes(lData[i][1])) {
           logSheet.deleteRow(i + 1);
@@ -1184,7 +1438,7 @@ function runSelfTests() {
   const passed = results.filter(r => r.ok).length;
   const failedItems = results.filter(r => !r.ok);
   const failed = failedItems.length;
-  const ok = failed === 0 && total === 31;
+  const ok = failed === 0 && total === 37;
   const elapsedMs = Date.now() - startedAt;
   const elapsedSec = (elapsedMs / 1000).toFixed(1);
   const slowestTop3 = results
@@ -1210,6 +1464,7 @@ function runSelfTests() {
     lines.push('• Test 18～24：群組登記、靜默入列、RBAC 成員管理、防污染與 Backup PASS');
     lines.push('• Test 25～27：跨群組個人總課表、雙向嚴格防撞與 myBusySlots 防污染 PASS');
     lines.push('• Test 28～31：Task 08 Token exp、四重快取失效、寫入穿透與 perf 0 讀表 PASS');
+    lines.push('• Test 32～37：Task 09 臨時教練管理、管理者代排／取消指派、綁定轉移與 LINE 防呆 PASS');
     if (slowestText) {
       lines.push(`⏱️ 最慢前 3 項：${slowestText}`);
     }

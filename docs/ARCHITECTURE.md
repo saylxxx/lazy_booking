@@ -11,7 +11,7 @@
 | `Config.js` | 工作表常數 `SHEETS`、預設課程 `DEFAULT_COURSES`、`initSheets()` 表頭初始化。 |
 | `Main.js` | `doGet`（LIFF 導引頁）、`doPost`（Calendar API / LINE Webhook 分流）、API 路由、ID Token／舊簽章驗身與寫入冪等防重。 |
 | `LineHandler.js` | LINE 群組與 1 對 1 Webhook 路由、群組登記／靜默報到、扣課／沖銷與測試群 `/test` 工具列。 |
-| `CalendarApi.js` | 月曆查詢、預約／改期／取消、學生批次異動、排課設定、教練符號、課表匯出／預檢匯入、復原、成員管理與跨群個人總課表／雙向撞課檢核。 |
+| `CalendarApi.js` | 月曆查詢、預約／改期／取消、學生批次異動、排課設定、教練符號、課表匯出／預檢匯入、復原、成員管理、臨時教練代排／綁定轉移與跨群總課表／雙向撞課檢核。 |
 | `FlexCards.js` | LINE Flex Message 單卡與 Carousel 建構器（入口、登記、群組選擇、1 對 1 主面板、排課輪播、扣課／堂數／明細卡片）。 |
 | `SheetRepo.js` | Google Sheets 讀寫、Schedules 局部寫入引擎、跨群排課／撞課查詢、LINE API 呼叫、權限能力矩陣、`CacheService` 管理與日期工具。 |
 | `Tests.js` | 內建沙盒自測腳本（`runSelfTests`），零 LINE 推播並於結束後自動清場。 |
@@ -61,6 +61,12 @@
 | `getGroupMembers` (`apiGetGroupMembers`) | 讀取 | `groupId?` | `canManageMembers` | `apiGetGroupMembers` |
 | `batchUpdateGroupMembers` (`apiBatchUpdateGroupMembers`) | 寫入 | `updates[{userId, role, isGroupAdmin}]` | `canManageMembers` | `apiBatchUpdateGroupMembers` |
 | `syncGroupName` (`apiSyncGroupName`) | 寫入 | `groupId?` | `canSyncGroupInfo` | `apiSyncGroupName` |
+| `getTempCoaches` (`apiGetTempCoaches`) | 讀取 | `groupId?` | `canManageMembers` | `apiGetTempCoaches` |
+| `createTempCoach` (`apiCreateTempCoach`) | 寫入 | `displayName`, `emoji?`, `currentMonthStr?` | `canManageMembers` | `apiCreateTempCoach` |
+| `deleteTempCoach` (`apiDeleteTempCoach`) | 寫入 | `tempCoachId`, `currentMonthStr?` | `canManageMembers` | `apiDeleteTempCoach` |
+| `adminAssignSlot` (`apiAdminAssignSlot`) | 寫入 | `date`/`dateStr`, `hour`, `targetCoachId`（空值轉取消） | `canManageMembers` | `apiAdminAssignSlot` |
+| `adminUnassignSlot` (`apiAdminUnassignSlot`) | 寫入 | `date`/`dateStr`, `hour` | `canManageMembers` | `apiAdminUnassignSlot` |
+| `bindTempCoach` (`apiBindTempCoach`) | 寫入 | `tempCoachId`, `realCoachId`, `currentMonthStr?` | `canManageMembers` | `apiBindTempCoach` |
 
 ---
 
@@ -105,7 +111,7 @@
 
 ### `LockService.getScriptLock()` 使用位置
 - **`tryLock(15000)`**：`Main.js` `doPost()`（Webhook 事件迴圈）、`Backup.js` `runWeeklyBackup()`。
-- **`tryLock(10000)`**：`CalendarApi.js`（`apiUndoScheduleAction`、`apiSaveMyEmoji`、`apiSaveStudentMonthChanges`、`apiSaveScheduleSettings`、`apiBookSlot`、`apiCancelOrRescheduleSlot`、`apiImportScheduleText`）；`SheetRepo.js`（`registerGroup`、`syncGroupName`、`isGroupRegistered` 懶遷移、`batchUpdateGroupMembers`）。
+- **`tryLock(10000)`**：`CalendarApi.js`（`apiUndoScheduleAction`、`apiSaveMyEmoji`、`apiSaveStudentMonthChanges`、`apiSaveScheduleSettings`、`apiBookSlot`、`apiCancelOrRescheduleSlot`、`apiImportScheduleText`、`apiCreateTempCoach`、`apiDeleteTempCoach`、`apiAdminAssignSlot`、`apiAdminUnassignSlot`、`apiBindTempCoach`）；`SheetRepo.js`（`registerGroup`、`syncGroupName`、`isGroupRegistered` 懶遷移、`batchUpdateGroupMembers`）。
 
 ---
 
@@ -118,4 +124,5 @@
   - `role === 'pending'`：無排課／帳務權限（前端進降級畫面，後端不回傳敏感課表與備註）。
   - `isGroupAdmin === true`：`canManageMembers`、`canSyncGroupInfo`；群組至少須保留 1 位群管（`LAST_ADMIN_REQUIRED`）。
   - `isSystemAdmin`（`ADMIN_USER_IDS`）：跨群具 `canManageMembers`、`canSyncGroupInfo`、`canPreviewTrainerView`、`canResetGroupData`；於 `TEST_GROUP_ID` 另開 `canUseTestTools`（`/test` 工具列）。
-- **多群組與雙向撞課**：群組解析依序為「請求 `groupId` → 唯一群組 → `active_grp_{userId}` → `NEED_SELECT`」；開課、預約、改期、匯入皆強制檢核跨群組 `BOOKED` 衝突（`CROSS_GROUP_CONFLICT`，禁止繞過）。
+- **多群組與雙向撞課**：群組解析依序為「請求 `groupId` → 唯一群組 → `active_grp_{userId}` → `NEED_SELECT`」；開課、預約、改期、匯入、代排皆強制檢核跨群組 `BOOKED` 衝突（`CROSS_GROUP_CONFLICT`，禁止繞過）。
+- **臨時教練代表（`TEMP_COACH_*`）**：寫入 `Users`（`role='trainer'`、`is_group_admin=false`），排除於成員權限管理與懶遷移外；`pushMessages`／`replyMessages` fallback／`fetchGroupMemberName` 遇 `TEMP_COACH_*` 一律安全略過；`bindTempCoach` 穿透快取檢核同群＋跨群全部衝堂後轉移全部過去／未來課表並移除虛擬列。

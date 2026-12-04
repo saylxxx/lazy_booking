@@ -43,6 +43,11 @@ const state = {
   personalMonthStr: '',
   personalFilter: 'all',
   personalLoading: false,
+  tempCoaches: [],
+  realCoaches: [],
+  tempCoachesLoading: false,
+  bindingTempCoachId: '',
+  adminAssignTarget: null,
   perfEnabled: false,
   perf: {
     initStartMs: 0,
@@ -68,6 +73,26 @@ function escapeHtml(str) {
 
 function padHour(h) {
   return (Number(h) < 10 ? '0' : '') + Number(h) + ':00';
+}
+
+function isTempCoachId(userId) {
+  return typeof userId === 'string' && userId.trim().startsWith('TEMP_COACH_');
+}
+
+function isSavedOpenSlot(dateStr, hour) {
+  if (!state.monthData || !state.monthData.slots) return false;
+  const key = `${dateStr}_${hour}`;
+  if (state.pendingChanges && state.pendingChanges[key]) return false;
+  const base = state.monthData.slots[key];
+  return Boolean(base && base.status === 'OPEN');
+}
+
+function isSavedBookedSlot(dateStr, hour) {
+  if (!state.monthData || !state.monthData.slots) return false;
+  const key = `${dateStr}_${hour}`;
+  if (state.pendingChanges && state.pendingChanges[key]) return false;
+  const base = state.monthData.slots[key];
+  return Boolean(base && base.status === 'BOOKED');
 }
 
 function genReqId() {
@@ -337,13 +362,15 @@ function applyReadOnlyLockState() {
   const locked = Boolean(state.isCacheReadOnly);
   const selectors = [
     '#btnMembers',
+    '#btnTempCoaches',
     '#btnSaveOnly',
     '#btnSaveNotify',
     '#studentControls .stepper button',
     '#studentControls button[onclick="openImportModal()"]',
     '#studentControls button[onclick="openSettingsModal()"]',
     '#trainerControls button[onclick="openMyEmojiModal()"]',
-    '#weekRuleBox .stepper button'
+    '#weekRuleBox .stepper button',
+    '.btn-slot-assign'
   ];
   selectors.forEach(sel => {
     document.querySelectorAll(sel).forEach(el => {
@@ -1253,10 +1280,14 @@ function renderAll() {
 
   const caps = getUserCapabilities();
 
-  // 依 capabilities 控制「👥 成員」管理按鈕（僅 canManageMembers === true 顯示）
+  // 依 capabilities 控制「👥 成員」與「🧑‍🏫 臨時教練」管理按鈕（僅 canManageMembers === true 顯示）
   const membersBtn = document.getElementById('btnMembers');
   if (membersBtn) {
     membersBtn.style.display = caps.canManageMembers ? 'inline-block' : 'none';
+  }
+  const tempCoachesBtn = document.getElementById('btnTempCoaches');
+  if (tempCoachesBtn) {
+    tempCoachesBtn.style.display = caps.canManageMembers ? 'inline-block' : 'none';
   }
 
   // 多群組切換按鈕
@@ -1476,6 +1507,8 @@ function renderOverviewList() {
   const dates = state.monthData.monthDates;
   const dayNames = ['日', '一', '二', '三', '四', '五', '六'];
   const isStudent = isStudentView();
+  const caps = getUserCapabilities();
+  const canAdminAssign = Boolean(caps.canManageMembers);
   let html = '';
   let activeDaysCount = 0;
 
@@ -1517,12 +1550,14 @@ function renderOverviewList() {
 
       if (s.status === 'BOOKED') {
         const isMine = s.trainerId === state.userId;
+        const canManageSlot = isMine || (canAdminAssign && isSavedBookedSlot(dStr, s.hour));
         const isReschedSrc = state.rescheduleFrom && state.rescheduleFrom.date === dStr && state.rescheduleFrom.hour === s.hour;
         const tag = escapeHtml(s.trainerTag || s.trainerName);
-        const rightText = isSyncing ? '同步中...' : (isReadOnly ? '同步中...' : (isMine ? '管理 ▸' : '已預約'));
+        const tempBadge = isTempCoachId(s.trainerId) ? ' <span class="temp-tag-badge">臨時</span>' : '';
+        const rightText = isSyncing ? '同步中...' : (isReadOnly ? '同步中...' : (canManageSlot ? '管理 ▸' : '已預約'));
         html += `
           <div class="ov-slot booked ${isMine ? 'mine' : ''} ${isReschedSrc ? 'resched-src' : ''}${syncCls}${roCls}" data-slot-key="${slotKey}"${roAttr} ${(isSyncing || isReadOnly) ? '' : `onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)"`}>
-            <span>${padHour(s.hour)}｜${tag}${isReschedSrc ? '（改期原時段）' : ''}</span>
+            <span>${padHour(s.hour)}｜${tag}${tempBadge}${isReschedSrc ? '（改期原時段）' : ''}</span>
             <span style="font-size:11px;">${rightText}</span>
           </div>
         `;
@@ -1535,12 +1570,16 @@ function renderOverviewList() {
         const busyEntries = (state.myBusySlots && state.myBusySlots[slotKey]) || [];
         const hasOtherBusy = busyEntries.length > 0;
         const busyGroupName = hasOtherBusy ? escapeHtml(busyEntries[0].groupName || '其他群組') : '';
+        const showAssignBtn = canAdminAssign && !isSyncing && isSavedOpenSlot(dStr, s.hour);
+        const assignBtnHtml = showAssignBtn
+          ? `<button type="button" class="btn-slot-assign" data-assign-key="${slotKey}" ${isReadOnly ? 'disabled' : ''} onclick="event.stopPropagation(); openAdminAssignModal('${dStr}', ${s.hour})">👤 指派</button>`
+          : '';
 
         if (!isStudent && !isSyncing && hasOtherBusy) {
           html += `
             <div class="ov-slot open other-busy${roCls}" data-slot-key="${slotKey}"${roAttr} ${isReadOnly ? '' : `onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)"`}>
               <span>${padHour(s.hour)}｜⛔ 他群有課：${busyGroupName}</span>
-              <span style="font-size:11px; font-weight:700;">撞課阻擋</span>
+              <span class="ov-slot-right">${assignBtnHtml}<span style="font-size:11px; font-weight:700;">撞課阻擋</span></span>
             </div>
           `;
         } else if (!isStudent && !isSyncing && (effWeekFull || effDayFull)) {
@@ -1556,7 +1595,7 @@ function renderOverviewList() {
           html += `
             <div class="ov-slot open${hasOtherBusy ? ' other-busy' : ''}${syncCls}${roCls}" data-slot-key="${slotKey}"${roAttr} ${(isSyncing || isReadOnly) ? '' : `onclick="onOverviewSlotClick('${dStr}', ${s.hour}, this)"`}>
               <span>${padHour(s.hour)}｜🟢 待認領${busyHint}</span>
-              <span style="font-size:12px; font-weight:700;">${actionText}</span>
+              <span class="ov-slot-right">${assignBtnHtml}<span style="font-size:12px; font-weight:700;">${actionText}</span></span>
             </div>
           `;
         }
@@ -1575,6 +1614,14 @@ function renderOverviewList() {
 
 function onOverviewSlotClick(dateStr, hour, triggerEl) {
   if (state.isCacheReadOnly) return;
+  const caps = getUserCapabilities();
+  if (caps.canManageMembers && isSavedBookedSlot(dateStr, hour)) {
+    const slot = state.monthData.slots[`${dateStr}_${hour}`];
+    if (slot) {
+      openCoachManageModal(slot);
+      return;
+    }
+  }
   if (isStudentView()) {
     openDayModal(dateStr);
   } else {
@@ -1617,6 +1664,8 @@ function renderDayModalContent(dateStr) {
   }
 
   const listEl = document.getElementById('daySlotList');
+  const caps = getUserCapabilities();
+  const canAdminAssign = Boolean(caps.canManageMembers);
   let html = '';
   for (let h = state.monthData.config.startHour; h <= state.monthData.config.endHour; h++) {
     const slotKey = `${dateStr}_${h}`;
@@ -1631,7 +1680,8 @@ function renderDayModalContent(dateStr) {
     if (s.status === 'BOOKED') {
       const isMine = s.trainerId === state.userId;
       cls += isMine ? ' booked mine' : ' booked';
-      label = `${padHour(h)}｜${escapeHtml(s.trainerTag || s.trainerName)}`;
+      const tempSuffix = isTempCoachId(s.trainerId) ? ' [臨時]' : '';
+      label = `${padHour(h)}｜${escapeHtml(s.trainerTag || s.trainerName)}${tempSuffix}`;
     } else if (hasOtherBusy && s.status !== 'OPEN') {
       cls += ' other-busy';
       label = `${padHour(h)}｜⛔ 他群有課：${busyName}`;
@@ -1670,7 +1720,17 @@ function renderDayModalContent(dateStr) {
 
     const disabledSlot = isSyncing || state.isCacheReadOnly;
     const roAttr = state.isCacheReadOnly ? ' aria-disabled="true"' : '';
-    html += `<div class="${cls}" data-slot-key="${slotKey}"${roAttr} ${disabledSlot ? '' : `onclick="onModalSlotClick('${dateStr}', ${h}, this)"`}>${label}</div>`;
+    const slotBtnHtml = `<div class="${cls}" data-slot-key="${slotKey}"${roAttr} ${disabledSlot ? '' : `onclick="onModalSlotClick('${dateStr}', ${h}, this)"`}>${label}</div>`;
+    if (canAdminAssign && !isSyncing && isSavedOpenSlot(dateStr, h)) {
+      html += `
+        <div class="slot-cell-wrap">
+          ${slotBtnHtml}
+          <button type="button" class="btn-slot-assign day-assign-btn" data-assign-key="${slotKey}" ${state.isCacheReadOnly ? 'disabled' : ''} onclick="event.stopPropagation(); openAdminAssignModal('${dateStr}', ${h})">👤 指派</button>
+        </div>
+      `;
+    } else {
+      html += slotBtnHtml;
+    }
   }
   listEl.innerHTML = html;
   applyReadOnlyLockState();
@@ -1687,8 +1747,17 @@ function adjSelectedWeekMax(delta) {
 
 function onModalSlotClick(dateStr, hour, triggerEl) {
   if (state.isCacheReadOnly) return;
+  const caps = getUserCapabilities();
   if (isStudentView()) {
     const key = `${dateStr}_${hour}`;
+    if (caps.canManageMembers && isSavedBookedSlot(dateStr, hour)) {
+      const bookedSlot = state.monthData.slots[key];
+      if (bookedSlot) {
+        closeModalById('dayModalBg');
+        openCoachManageModal(bookedSlot);
+        return;
+      }
+    }
     const baseSlot = state.monthData.slots[key] || { status: 'BLOCKED' };
     const cur = getEffectiveSlot(dateStr, hour).status;
     const next = (cur === 'OPEN') ? 'BLOCKED' : 'OPEN';
@@ -1713,10 +1782,15 @@ function onModalSlotClick(dateStr, hour, triggerEl) {
 function handleCoachSlotAction(dateStr, hour, triggerEl) {
   if (state.isCacheReadOnly || state.inFlight) return;
   const caps = getUserCapabilities();
+  const s = getEffectiveSlot(dateStr, hour);
+  if (s.status === 'BOOKED' && caps.canManageMembers && isSavedBookedSlot(dateStr, hour)) {
+    closeModalById('dayModalBg');
+    openCoachManageModal(state.monthData.slots[`${dateStr}_${hour}`] || s);
+    return;
+  }
   if (!caps.canBookSlots && !(caps.canPreviewTrainerView && state.previewAsTrainer)) return;
   const key = `${dateStr}_${hour}`;
   if (state.syncingSlots.has(key)) return;
-  const s = getEffectiveSlot(dateStr, hour);
   const weekStart = getSundayStr(dateStr);
   const wMax = getEffectiveWeeklyMax(weekStart);
   const wBooked = getWeekBookedCount(weekStart);
@@ -1766,14 +1840,41 @@ function handleCoachSlotAction(dateStr, hour, triggerEl) {
   }
 }
 
+function stageBlockBookedSlotAsStudent(dateStr, hour) {
+  closeModalById('coachModalBg');
+  const key = `${dateStr}_${hour}`;
+  state.pendingChanges[key] = { date: dateStr, hour: Number(hour), status: 'BLOCKED' };
+  renderAll();
+  showToast('ℹ️ 已暫存為禁排（請按底部儲存生效）', 'info');
+}
+
 function openCoachManageModal(slot) {
-  document.getElementById('cModalTitle').textContent = `已排時段：${slot.date.slice(5)} ${padHour(slot.hour)}`;
+  const caps = getUserCapabilities();
+  const isMine = slot.trainerId === state.userId;
+  const canCoachSelfManage = isMine && !isStudentView() && (caps.canBookSlots || (caps.canPreviewTrainerView && state.previewAsTrainer));
+  const coachLabel = `${slot.trainerTag || slot.trainerName || '教練'}${isTempCoachId(slot.trainerId) ? ' [臨時]' : ''}`;
+  document.getElementById('cModalTitle').textContent = `已排時段：${slot.date.slice(5)} ${padHour(slot.hour)}｜${coachLabel}`;
+  const descEl = document.getElementById('cModalDesc');
+  if (descEl) {
+    descEl.textContent = caps.canManageMembers && !canCoachSelfManage
+      ? '您可取消此時段的教練指派，退回「學生已開放、未認領」狀態：'
+      : '您可以一鍵換到其他開放空檔，或取消釋出額度：';
+  }
   const act = document.getElementById('cModalActions');
-  act.innerHTML = `
-    <button id="btnCoachResched" class="btn-warn" onclick="startRescheduleMode('${slot.date}', ${slot.hour})">🔄 改期（換到其他綠色空檔）</button>
-    <button id="btnCoachCancel" class="btn-danger" onclick="execCancelOrReschedule('${slot.date}', ${slot.hour}, null, null, this)">❌ 取消此時段（釋出額度）</button>
-    <button class="btn-cancel" onclick="closeModalById('coachModalBg')">↩️ 關閉</button>
-  `;
+  const btns = [];
+  if (canCoachSelfManage) {
+    btns.push(`<button id="btnCoachResched" class="btn-warn" onclick="startRescheduleMode('${slot.date}', ${slot.hour})">🔄 改期（換到其他綠色空檔）</button>`);
+  }
+  if (caps.canManageMembers) {
+    btns.push(`<button id="btnAdminUnassignSlot" class="btn-danger" onclick="confirmAdminUnassignSlot('${slot.date}', ${slot.hour})">❌ 取消指派（退回待認領）</button>`);
+  } else if (canCoachSelfManage) {
+    btns.push(`<button id="btnCoachCancel" class="btn-danger" onclick="execCancelOrReschedule('${slot.date}', ${slot.hour}, null, null, this)">❌ 取消此時段（釋出額度）</button>`);
+  }
+  if (isStudentView() && caps.canManageMembers) {
+    btns.push(`<button class="btn-secondary" onclick="stageBlockBookedSlotAsStudent('${slot.date}', ${slot.hour})">⛔ 設回禁排（暫存草稿）</button>`);
+  }
+  btns.push(`<button class="btn-cancel" onclick="closeModalById('coachModalBg')">↩️ 關閉</button>`);
+  act.innerHTML = btns.join('');
   document.getElementById('coachModalBg').style.display = 'flex';
 }
 
@@ -2177,12 +2278,15 @@ function openSettingsModal() {
   if (tList.length === 0) {
     tBox.innerHTML = `<div style="font-size:12px; color:#64748B;">尚無教練建檔</div>`;
   } else {
-    tBox.innerHTML = tList.map(t => `
+    tBox.innerHTML = tList.map(t => {
+      const tempBadge = (t.isTemp || isTempCoachId(t.userId)) ? ' <span class="temp-tag-badge">臨時</span>' : '';
+      return `
       <div class="row-input">
-        <span>${escapeHtml(t.displayName)}</span>
+        <span>${escapeHtml(t.displayName)}${tempBadge}</span>
         <input type="text" data-trainer-id="${escapeHtml(t.userId)}" value="${escapeHtml(t.avatarEmoji || '')}" placeholder="如 🧚‍♀️" maxlength="8" />
       </div>
-    `).join('');
+    `;
+    }).join('');
   }
 
   document.getElementById('settingsModalBg').style.display = 'flex';
@@ -2773,13 +2877,15 @@ async function jumpToGroupMonth(targetGroupId, targetMonthStr) {
   }
 }
 
-function openConflictModal(conflictTarget, conflicts, fallbackDate, fallbackHour) {
+function openConflictModal(conflictTarget, conflicts, fallbackDate, fallbackHour, customTitle) {
   const titleEl = document.getElementById('conflictModalTitle');
   const listEl = document.getElementById('conflictList');
   const modalBg = document.getElementById('conflictModalBg');
   if (!modalBg || !titleEl || !listEl) return;
 
-  if (conflictTarget === 'student') {
+  if (customTitle) {
+    titleEl.textContent = customTitle;
+  } else if (conflictTarget === 'student') {
     titleEl.textContent = '⛔ 該時段學生於其他群組已有排課';
   } else {
     titleEl.textContent = '⛔ 您在同時段於其他群組已有排課';
@@ -2810,5 +2916,514 @@ function openPersonalFromConflictModal() {
   closeModalById('conflictModalBg');
   closeModalById('dayModalBg');
   closeModalById('importModalBg');
+  closeModalById('adminAssignModalBg');
   switchTab('personal');
+}
+
+// ==========================================
+// Task 09：臨時教練管理、管理者代排與帳號綁定轉移
+// ==========================================
+function syncMonthDataTrainers(trainers) {
+  if (Array.isArray(trainers) && state.monthData) {
+    state.monthData.trainers = trainers;
+  }
+}
+
+function renderTempCoachList() {
+  const listEl = document.getElementById('tempCoachList');
+  if (!listEl) return;
+
+  const list = Array.isArray(state.tempCoaches) ? state.tempCoaches : [];
+  if (list.length === 0) {
+    listEl.innerHTML = `<div class="ov-empty">目前尚未建立任何臨時教練。</div>`;
+    return;
+  }
+
+  listEl.innerHTML = list.map(tc => {
+    const emojiStr = tc.avatarEmoji || tc.emoji || '👤';
+    const count = Number(tc.bookedCount) || 0;
+    return `
+      <div class="temp-coach-row" data-temp-coach-id="${escapeHtml(tc.userId)}">
+        <div class="temp-coach-info">
+          <div class="temp-coach-name">${escapeHtml(emojiStr)} ${escapeHtml(tc.displayName || '臨時教練')}<span class="temp-tag-badge">臨時</span></div>
+          <div class="temp-coach-meta">名下課表：${count} 堂</div>
+        </div>
+        <div class="temp-coach-actions">
+          <button type="button" class="btn-temp-bind" data-bind-id="${escapeHtml(tc.userId)}" onclick="openBindTempCoachPanel('${escapeHtml(tc.userId)}')">🔗 綁定真實教練</button>
+          <button type="button" class="btn-temp-delete" data-delete-id="${escapeHtml(tc.userId)}" onclick="execDeleteTempCoach('${escapeHtml(tc.userId)}')">🗑️ 刪除</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function openTempCoachModal() {
+  if (state.isCacheReadOnly) return;
+  if (!getUserCapabilities().canManageMembers) return;
+
+  const modalBg = document.getElementById('tempCoachModalBg');
+  const listEl = document.getElementById('tempCoachList');
+  const errBox = document.getElementById('tempCoachErrBox');
+  const nameInp = document.getElementById('tempCoachNameInput');
+  const emojiInp = document.getElementById('tempCoachEmojiInput');
+
+  if (errBox) {
+    errBox.textContent = '';
+    errBox.style.display = 'none';
+  }
+  if (nameInp) nameInp.value = '';
+  if (emojiInp) emojiInp.value = '';
+  closeBindTempCoachPanel();
+
+  if (listEl) listEl.innerHTML = `<div class="ov-empty">⏳ 正在載入臨時教練清單...</div>`;
+  if (modalBg) modalBg.style.display = 'flex';
+
+  await refreshTempCoachesData();
+}
+
+async function refreshTempCoachesData() {
+  const listEl = document.getElementById('tempCoachList');
+  state.tempCoachesLoading = true;
+  try {
+    const res = await callGasApi('apiGetTempCoaches', {}, false);
+    if (!res || res.needSelectGroup) {
+      closeModalById('tempCoachModalBg');
+      return;
+    }
+    state.tempCoaches = Array.isArray(res.tempCoaches) ? res.tempCoaches : [];
+    state.realCoaches = Array.isArray(res.realCoaches) ? res.realCoaches : [];
+    renderTempCoachList();
+  } catch (err) {
+    if (err && err.message === 'AUTH_REDIRECT') return;
+    if (listEl) {
+      listEl.innerHTML = `<div class="ov-empty">❌ 載入臨時教練清單失敗：${escapeHtml((err && err.message) ? err.message : String(err))}</div>`;
+    }
+  } finally {
+    state.tempCoachesLoading = false;
+  }
+}
+
+function pickTempCoachEmoji(em) {
+  const inp = document.getElementById('tempCoachEmojiInput');
+  if (inp) inp.value = em;
+}
+
+async function submitCreateTempCoach() {
+  if (state.isCacheReadOnly || !getUserCapabilities().canManageMembers || state.inFlight) return;
+  const nameInp = document.getElementById('tempCoachNameInput');
+  const emojiInp = document.getElementById('tempCoachEmojiInput');
+  const errBox = document.getElementById('tempCoachErrBox');
+  const btn = document.getElementById('btnCreateTempCoach');
+
+  const displayName = nameInp ? nameInp.value.trim() : '';
+  const emoji = emojiInp ? emojiInp.value.trim() : '';
+
+  if (errBox) {
+    errBox.textContent = '';
+    errBox.style.display = 'none';
+  }
+
+  if (!displayName) {
+    if (errBox) {
+      errBox.textContent = '❌ 請輸入臨時教練名稱';
+      errBox.style.display = 'block';
+    }
+    return;
+  }
+
+  state.inFlight = true;
+  state.activeWrites++;
+  updateSyncBar();
+  const origText = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ 建立中...';
+  }
+
+  try {
+    const res = await callGasApi('apiCreateTempCoach', {
+      displayName,
+      emoji,
+      currentMonthStr: state.currentMonthStr
+    }, true);
+    if (!res || res.needSelectGroup) return;
+
+    invalidateFrontendMonthCache(null, true);
+    if (Array.isArray(res.trainers)) {
+      syncMonthDataTrainers(res.trainers);
+    } else if (res.coach && state.monthData) {
+      state.monthData.trainers = [...(state.monthData.trainers || []), res.coach];
+    }
+    if (res.coach) {
+      state.tempCoaches = [...(state.tempCoaches || []), Object.assign({ bookedCount: 0 }, res.coach)];
+      renderTempCoachList();
+    }
+    if (nameInp) nameInp.value = '';
+    if (emojiInp) emojiInp.value = '';
+    showToast(`✅ 已建立臨時教練「${(res.coach && (res.coach.avatarEmoji || res.coach.emoji)) || ''} ${displayName}」`, 'success');
+    await refreshTempCoachesData();
+  } catch (err) {
+    if (err && err.message === 'AUTH_REDIRECT') return;
+    const msg = (err && err.message) ? err.message : String(err);
+    if (errBox) {
+      errBox.textContent = '❌ ' + msg;
+      errBox.style.display = 'block';
+    }
+    showToast('❌ ' + msg, 'error', 4200);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+    state.activeWrites = Math.max(0, state.activeWrites - 1);
+    updateSyncBar();
+    state.inFlight = false;
+  }
+}
+
+async function execDeleteTempCoach(tempCoachId) {
+  if (state.isCacheReadOnly || !getUserCapabilities().canManageMembers || state.inFlight || !tempCoachId) return;
+  const target = (state.tempCoaches || []).find(tc => tc.userId === tempCoachId);
+  const label = target ? `${target.avatarEmoji || target.emoji || ''} ${target.displayName}`.trim() : '此臨時教練';
+  if (!confirm(`確定要刪除臨時教練「${label}」嗎？`)) return;
+
+  state.inFlight = true;
+  state.activeWrites++;
+  updateSyncBar();
+  try {
+    const res = await callGasApi('apiDeleteTempCoach', {
+      tempCoachId,
+      currentMonthStr: state.currentMonthStr
+    }, true);
+    if (!res || res.needSelectGroup) return;
+
+    invalidateFrontendMonthCache(null, true);
+    if (Array.isArray(res.trainers)) {
+      syncMonthDataTrainers(res.trainers);
+    } else if (state.monthData && Array.isArray(state.monthData.trainers)) {
+      state.monthData.trainers = state.monthData.trainers.filter(t => t.userId !== tempCoachId);
+    }
+    if (state.bindingTempCoachId === tempCoachId) {
+      closeBindTempCoachPanel();
+    }
+    state.tempCoaches = (state.tempCoaches || []).filter(tc => tc.userId !== tempCoachId);
+    renderTempCoachList();
+    showToast(`✅ 已刪除臨時教練「${label}」`, 'success');
+  } catch (err) {
+    if (err && err.message === 'AUTH_REDIRECT') return;
+    showToast('❌ ' + ((err && err.message) ? err.message : String(err)), 'error', 4500);
+  } finally {
+    state.activeWrites = Math.max(0, state.activeWrites - 1);
+    updateSyncBar();
+    state.inFlight = false;
+  }
+}
+
+function openBindTempCoachPanel(tempCoachId) {
+  const target = (state.tempCoaches || []).find(tc => tc.userId === tempCoachId);
+  if (!target) return;
+
+  state.bindingTempCoachId = tempCoachId;
+  const box = document.getElementById('tempCoachBindBox');
+  const titleEl = document.getElementById('tempBindTitle');
+  const sel = document.getElementById('bindRealCoachSelect');
+  const conflictBox = document.getElementById('bindConflictBox');
+  const confirmBtn = document.getElementById('btnConfirmBindTempCoach');
+
+  if (titleEl) {
+    titleEl.textContent = `🔗 綁定「${target.avatarEmoji || target.emoji || '👤'} ${target.displayName}」（名下 ${Number(target.bookedCount) || 0} 堂課）`;
+  }
+  if (conflictBox) {
+    conflictBox.textContent = '';
+    conflictBox.style.display = 'none';
+  }
+
+  const reals = Array.isArray(state.realCoaches) ? state.realCoaches : [];
+  if (sel) {
+    if (reals.length === 0) {
+      sel.innerHTML = `<option value="">（尚無已登記的真實教練）</option>`;
+      sel.disabled = true;
+      if (confirmBtn) confirmBtn.disabled = true;
+    } else {
+      sel.disabled = false;
+      sel.innerHTML = reals.map(rc => {
+        const em = rc.avatarEmoji || rc.emoji || '';
+        const text = em ? `${em} ${rc.displayName}` : rc.displayName;
+        return `<option value="${escapeHtml(rc.userId)}">${escapeHtml(text)}</option>`;
+      }).join('');
+      if (confirmBtn) confirmBtn.disabled = false;
+    }
+  }
+  if (box) box.style.display = 'block';
+}
+
+function closeBindTempCoachPanel() {
+  state.bindingTempCoachId = '';
+  const box = document.getElementById('tempCoachBindBox');
+  const conflictBox = document.getElementById('bindConflictBox');
+  if (box) box.style.display = 'none';
+  if (conflictBox) {
+    conflictBox.textContent = '';
+    conflictBox.style.display = 'none';
+  }
+}
+
+async function submitBindTempCoach() {
+  if (state.isCacheReadOnly || !getUserCapabilities().canManageMembers || state.inFlight) return;
+  const tempCoachId = state.bindingTempCoachId;
+  const sel = document.getElementById('bindRealCoachSelect');
+  const conflictBox = document.getElementById('bindConflictBox');
+  const btn = document.getElementById('btnConfirmBindTempCoach');
+  const realCoachId = sel ? sel.value : '';
+
+  if (!tempCoachId || !realCoachId) {
+    showToast('❌ 請選擇目標真實教練', 'error');
+    return;
+  }
+
+  const tempObj = (state.tempCoaches || []).find(tc => tc.userId === tempCoachId);
+  const realObj = (state.realCoaches || []).find(rc => rc.userId === realCoachId);
+  const tempLabel = tempObj ? tempObj.displayName : '此臨時教練';
+  const realLabel = realObj ? realObj.displayName : '目標真實教練';
+
+  if (!confirm(`確定將「${tempLabel}」名下全部（含過去與未來）課表轉移給「${realLabel}」，並移除此臨時教練嗎？`)) {
+    return;
+  }
+
+  if (conflictBox) {
+    conflictBox.textContent = '';
+    conflictBox.style.display = 'none';
+  }
+
+  state.inFlight = true;
+  state.activeWrites++;
+  updateSyncBar();
+  const origText = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ 轉移中...';
+  }
+
+  try {
+    const res = await callGasApi('apiBindTempCoach', {
+      tempCoachId,
+      realCoachId,
+      currentMonthStr: state.currentMonthStr
+    }, true);
+    if (!res || res.needSelectGroup) return;
+
+    // 清除全群前端快取與個人總課表快取
+    invalidateFrontendMonthCache(null, true);
+    state.personalData = null;
+    if (Array.isArray(res.trainers)) {
+      syncMonthDataTrainers(res.trainers);
+    }
+
+    closeBindTempCoachPanel();
+    state.tempCoaches = (state.tempCoaches || []).filter(tc => tc.userId !== tempCoachId);
+    renderTempCoachList();
+
+    const transferred = Number(res.transferredCount) || 0;
+    showToast(`✅ 已成功轉移 ${transferred} 堂課表至「${realLabel}」並移除臨時教練！`, 'success', 4200);
+    await loadMonth(state.currentMonthStr || '', false, { skipCache: true });
+  } catch (err) {
+    if (err && err.message === 'AUTH_REDIRECT') return;
+    const msg = (err && err.message) ? err.message : String(err);
+    if (conflictBox) {
+      if (Array.isArray(err && err.conflicts) && err.conflicts.length > 0) {
+        const itemsHtml = err.conflicts.map(c => {
+          const dPart = c.date ? c.date.slice(5).replace('-', '/') : '';
+          const tPart = (c.hour !== undefined && c.hour !== null) ? padHour(c.hour) : '';
+          const gName = c.groupName || '其他群組';
+          return `• ${escapeHtml(dPart)} ${escapeHtml(tPart)}（📍 ${escapeHtml(gName)}）`;
+        }).join('<br>');
+        conflictBox.innerHTML = `<strong>⛔ ${escapeHtml(msg)}：</strong><br>${itemsHtml}`;
+      } else {
+        conflictBox.textContent = '❌ ' + msg;
+      }
+      conflictBox.style.display = 'block';
+    }
+    showToast('❌ ' + msg, 'error', 4500);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+    state.activeWrites = Math.max(0, state.activeWrites - 1);
+    updateSyncBar();
+    state.inFlight = false;
+  }
+}
+
+function openAdminAssignModal(dateStr, hour) {
+  if (state.isCacheReadOnly || !getUserCapabilities().canManageMembers) return;
+  if (!isSavedOpenSlot(dateStr, hour)) {
+    showToast('⚠️ 僅能針對學生已儲存的開放時段指派教練', 'error');
+    return;
+  }
+
+  state.adminAssignTarget = { dateStr, hour: Number(hour) };
+  const p = dateStr.split('-').map(Number);
+  const dayNames = ['日', '一', '二', '三', '四', '五', '六'];
+  const dow = new Date(p[0], p[1] - 1, p[2], 12, 0, 0).getDay();
+
+  const titleEl = document.getElementById('adminAssignTitle');
+  const sel = document.getElementById('adminAssignCoachSelect');
+  const emptyHint = document.getElementById('adminAssignEmptyHint');
+  const confirmBtn = document.getElementById('btnConfirmAdminAssign');
+
+  if (titleEl) {
+    titleEl.textContent = `👤 指派教練｜${p[1]}/${p[2]}（${dayNames[dow]}）${padHour(hour)}`;
+  }
+
+  const trainers = (state.monthData && Array.isArray(state.monthData.trainers)) ? state.monthData.trainers : [];
+  const sortedTrainers = trainers.slice().sort((a, b) => {
+    const aTemp = (a.isTemp || isTempCoachId(a.userId)) ? 1 : 0;
+    const bTemp = (b.isTemp || isTempCoachId(b.userId)) ? 1 : 0;
+    if (aTemp !== bTemp) return aTemp - bTemp;
+    return String(a.displayName || '').localeCompare(String(b.displayName || ''));
+  });
+
+  if (sel) {
+    if (sortedTrainers.length === 0) {
+      sel.innerHTML = `<option value="">（尚無可指派的教練）</option>`;
+      sel.disabled = true;
+      if (confirmBtn) confirmBtn.disabled = true;
+      if (emptyHint) {
+        emptyHint.textContent = 'ℹ️ 本群組尚未有教練，請先點擊下方按鈕新增臨時教練，或於「👥 成員」指派真實教練。';
+        emptyHint.style.display = 'block';
+      }
+    } else {
+      sel.disabled = false;
+      sel.innerHTML = sortedTrainers.map(t => {
+        const isTemp = Boolean(t.isTemp || isTempCoachId(t.userId));
+        const em = t.avatarEmoji || t.emoji || '';
+        const prefix = em ? `${em} ` : '';
+        const suffix = isTemp ? ' [臨時]' : '';
+        return `<option value="${escapeHtml(t.userId)}">${escapeHtml(prefix + (t.displayName || '教練') + suffix)}</option>`;
+      }).join('');
+      if (confirmBtn) confirmBtn.disabled = false;
+      if (emptyHint) emptyHint.style.display = 'none';
+    }
+  }
+
+  closeModalById('dayModalBg');
+  const modalBg = document.getElementById('adminAssignModalBg');
+  if (modalBg) modalBg.style.display = 'flex';
+}
+
+function openTempCoachFromAssignModal() {
+  closeModalById('adminAssignModalBg');
+  openTempCoachModal();
+}
+
+async function submitAdminAssignSlot() {
+  if (state.isCacheReadOnly || !getUserCapabilities().canManageMembers || state.inFlight) return;
+  const target = state.adminAssignTarget;
+  const sel = document.getElementById('adminAssignCoachSelect');
+  const btn = document.getElementById('btnConfirmAdminAssign');
+  const targetCoachId = sel ? sel.value : '';
+
+  if (!target || !targetCoachId) {
+    showToast('❌ 請選擇要指派的教練', 'error');
+    return;
+  }
+
+  const { dateStr, hour } = target;
+  const key = `${dateStr}_${hour}`;
+  state.inFlight = true;
+  state.syncingSlots.add(key);
+  state.activeWrites++;
+  updateSyncBar();
+  const origText = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ 指派中...';
+  }
+
+  try {
+    const res = await callGasApi('apiAdminAssignSlot', {
+      monthStr: state.currentMonthStr,
+      date: dateStr,
+      dateStr: dateStr,
+      hour: hour,
+      targetCoachId: targetCoachId
+    }, true);
+
+    if (res && !res.needSelectGroup) {
+      applyUpdatedSlots(res.updatedSlots, res.affectedMonths || [dateStr.slice(0, 7)]);
+      state.personalData = null;
+      closeModalById('adminAssignModalBg');
+      state.adminAssignTarget = null;
+      renderCalendar();
+      showToast('✅ 已成功指派教練！', 'success');
+    }
+  } catch (err) {
+    if (err && err.message === 'AUTH_REDIRECT') return;
+    if (err && err.errorCode === 'CROSS_GROUP_CONFLICT') {
+      closeModalById('adminAssignModalBg');
+      const customTitle = err.conflictTarget === 'trainer'
+        ? '⛔ 該教練在同時段於其他群組已有排課'
+        : '⛔ 該時段學生於其他群組已有排課';
+      openConflictModal(err.conflictTarget || 'trainer', err.conflicts || [], dateStr, hour, customTitle);
+      return;
+    }
+    showToast('❌ ' + ((err && err.message) ? err.message : String(err)), 'error', 4500);
+    if (err && err.errorCode === 'SLOT_CONFLICT') {
+      closeModalById('adminAssignModalBg');
+      silentRefreshMonth(state.currentMonthStr);
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+    state.syncingSlots.delete(key);
+    state.activeWrites = Math.max(0, state.activeWrites - 1);
+    updateSyncBar();
+    renderCalendar();
+    state.inFlight = false;
+  }
+}
+
+async function confirmAdminUnassignSlot(dateStr, hour) {
+  if (state.isCacheReadOnly || !getUserCapabilities().canManageMembers || state.inFlight) return;
+  if (!confirm('確定要取消此時段的教練指派，將時段退回「學生已開放、未認領」狀態嗎？')) {
+    return;
+  }
+
+  const key = `${dateStr}_${hour}`;
+  closeModalById('coachModalBg');
+  state.inFlight = true;
+  state.syncingSlots.add(key);
+  state.activeWrites++;
+  updateSyncBar();
+  renderCalendar();
+
+  try {
+    const res = await callGasApi('apiAdminUnassignSlot', {
+      monthStr: state.currentMonthStr,
+      date: dateStr,
+      dateStr: dateStr,
+      hour: Number(hour)
+    }, true);
+
+    if (res && !res.needSelectGroup) {
+      applyUpdatedSlots(res.updatedSlots, res.affectedMonths || [dateStr.slice(0, 7)]);
+      state.personalData = null;
+      showToast('✅ 已取消指派，時段已退回待認領狀態', 'success');
+    }
+  } catch (err) {
+    if (err && err.message === 'AUTH_REDIRECT') return;
+    showToast('❌ ' + ((err && err.message) ? err.message : String(err)), 'error', 4500);
+    if (err && err.errorCode === 'SLOT_CONFLICT') {
+      silentRefreshMonth(state.currentMonthStr);
+    }
+  } finally {
+    state.syncingSlots.delete(key);
+    state.activeWrites = Math.max(0, state.activeWrites - 1);
+    updateSyncBar();
+    renderCalendar();
+    state.inFlight = false;
+  }
 }

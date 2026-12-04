@@ -157,7 +157,7 @@ function handleCalendarApiPost(payload) {
     const resolvedDisplayName = payload._verifiedName || payload.displayName || '';
 
     // LIFF 進入自動靜默報到：若帶入已登記的 groupId 且該使用者尚未建檔（或為 left），靜默入列為 pending
-    if (requestedGroupId && isGroupRegistered(requestedGroupId)) {
+    if (requestedGroupId && !isTempCoachId(verifiedUserId) && isGroupRegistered(requestedGroupId)) {
       const existingMember = getUser(requestedGroupId, verifiedUserId);
       if (!existingMember || existingMember.status !== 'active') {
         const memberName = resolvedDisplayName || fetchGroupMemberName(requestedGroupId, verifiedUserId);
@@ -218,7 +218,12 @@ function handleCalendarApiPost(payload) {
       'importScheduleText', 'apiImportScheduleText',
       'undoScheduleAction', 'apiUndoScheduleAction',
       'batchUpdateGroupMembers', 'apiBatchUpdateGroupMembers',
-      'syncGroupName', 'apiSyncGroupName'
+      'syncGroupName', 'apiSyncGroupName',
+      'createTempCoach', 'apiCreateTempCoach',
+      'deleteTempCoach', 'apiDeleteTempCoach',
+      'adminAssignSlot', 'apiAdminAssignSlot',
+      'adminUnassignSlot', 'apiAdminUnassignSlot',
+      'bindTempCoach', 'apiBindTempCoach'
     ];
     if (payload.reqId && writeActions.includes(action)) {
       const cachedResp = CacheService.getScriptCache().get('req_' + payload.reqId);
@@ -289,6 +294,49 @@ function handleCalendarApiPost(payload) {
       case 'syncGroupName':
       case 'apiSyncGroupName':
         data = apiSyncGroupName(resolvedGroupId, verifiedUserId);
+        break;
+      case 'getTempCoaches':
+      case 'apiGetTempCoaches':
+        data = apiGetTempCoaches(resolvedGroupId, verifiedUserId);
+        break;
+      case 'createTempCoach':
+      case 'apiCreateTempCoach':
+        data = apiCreateTempCoach(resolvedGroupId, verifiedUserId, payload.displayName, payload.emoji, payload.currentMonthStr || payload.monthStr);
+        break;
+      case 'deleteTempCoach':
+      case 'apiDeleteTempCoach':
+        data = apiDeleteTempCoach(resolvedGroupId, verifiedUserId, payload.tempCoachId, payload.currentMonthStr || payload.monthStr);
+        break;
+      case 'adminAssignSlot':
+      case 'apiAdminAssignSlot':
+        data = apiAdminAssignSlot(
+          resolvedGroupId,
+          verifiedUserId,
+          payload.monthStr || payload.yearMonth,
+          payload.date || payload.dateStr,
+          payload.hour,
+          payload.targetCoachId
+        );
+        break;
+      case 'adminUnassignSlot':
+      case 'apiAdminUnassignSlot':
+        data = apiAdminUnassignSlot(
+          resolvedGroupId,
+          verifiedUserId,
+          payload.monthStr || payload.yearMonth,
+          payload.date || payload.dateStr,
+          payload.hour
+        );
+        break;
+      case 'bindTempCoach':
+      case 'apiBindTempCoach':
+        data = apiBindTempCoach(
+          resolvedGroupId,
+          verifiedUserId,
+          payload.tempCoachId,
+          payload.realCoachId,
+          payload.currentMonthStr || payload.monthStr
+        );
         break;
       default:
         throw new Error('未知的月曆操作：' + action);

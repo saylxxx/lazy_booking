@@ -1410,4 +1410,482 @@ test.describe('lazy_booking 前端 UI 自動化測試（Playwright）', () => {
     expect(mdReport).not.toContain(MOCK_TRAINER.displayName);
     expect(mdReport).not.toContain('MOCK_ID_TOKEN_E2E');
   });
+
+  test('Case 17：權限可見性 — 管理者可見「🧑‍🏫 臨時教練」入口與代排按鈕，一般學生／教練不可見', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    let activeMockUser = MOCK_ADMIN_STUDENT;
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(createBaseMonthData({ currentUser: activeMockUser })))
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    // 1. 管理者進入：可見「🧑‍🏫 臨時教練」與已儲存 OPEN 時段的「👤 指派」
+    await page.goto('/index.html');
+    await expect(page.locator('#loading')).toBeHidden();
+    await expect(page.locator('#btnTempCoaches')).toBeVisible();
+    await page.click('#tabOverview');
+    await expect(page.locator('.btn-slot-assign[data-assign-key="2026-12-10_10"]')).toBeVisible();
+
+    // 2. 一般學生進入：隱藏「🧑‍🏫 臨時教練」與指派按鈕
+    activeMockUser = MOCK_REGULAR_STUDENT;
+    await page.reload();
+    await expect(page.locator('#loading')).toBeHidden();
+    await expect(page.locator('#btnTempCoaches')).toBeHidden();
+    await page.click('#tabOverview');
+    await expect(page.locator('.btn-slot-assign')).toHaveCount(0);
+
+    // 3. 一般教練進入：隱藏「🧑‍🏫 臨時教練」與指派按鈕
+    activeMockUser = MOCK_TRAINER;
+    await page.reload();
+    await expect(page.locator('#loading')).toBeHidden();
+    await expect(page.locator('#btnTempCoaches')).toBeHidden();
+    await expect(page.locator('.btn-slot-assign')).toHaveCount(0);
+  });
+
+  test('Case 18：管理者建立臨時教練 → 指派至學生已開放時段 → 月曆與匯出課表正確顯示', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    const tempCoachId = 'TEMP_COACH_1733300000000_E2E1';
+    const tempCoachesState = [];
+    const trainersState = [Object.assign({}, MOCK_TRAINER, { isTemp: false })];
+    const slotsState = {
+      '2026-12-10_10': {
+        scheduleId: 'SC_T18_A',
+        date: '2026-12-10',
+        hour: 10,
+        status: 'OPEN',
+        trainerId: '',
+        trainerName: '',
+        trainerTag: '',
+        deductedTxId: ''
+      }
+    };
+
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        const data = createBaseMonthData({
+          currentUser: MOCK_ADMIN_STUDENT,
+          trainers: JSON.parse(JSON.stringify(trainersState)),
+          slots: JSON.parse(JSON.stringify(slotsState))
+        });
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(data))
+        });
+        return;
+      }
+      if (req.action === 'apiGetTempCoaches' || req.action === 'getTempCoaches') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess({
+            ok: true,
+            groupId: MOCK_GROUP_ID,
+            tempCoaches: JSON.parse(JSON.stringify(tempCoachesState)),
+            realCoaches: [{ userId: MOCK_TRAINER.userId, displayName: MOCK_TRAINER.displayName, avatarEmoji: MOCK_TRAINER.avatarEmoji }]
+          }))
+        });
+        return;
+      }
+      if (req.action === 'apiCreateTempCoach' || req.action === 'createTempCoach') {
+        const newCoach = {
+          userId: tempCoachId,
+          displayName: req.displayName,
+          emoji: req.emoji || '🦁',
+          avatarEmoji: req.emoji || '🦁',
+          role: 'trainer',
+          isTemp: true,
+          bookedCount: 0
+        };
+        tempCoachesState.push(newCoach);
+        trainersState.push(newCoach);
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess({
+            ok: true,
+            coach: newCoach,
+            trainers: JSON.parse(JSON.stringify(trainersState))
+          }))
+        });
+        return;
+      }
+      if (req.action === 'apiAdminAssignSlot' || req.action === 'adminAssignSlot') {
+        const picked = trainersState.find(t => t.userId === req.targetCoachId);
+        const updated = {
+          scheduleId: 'SC_T18_A',
+          date: req.date || req.dateStr,
+          hour: Number(req.hour),
+          status: 'BOOKED',
+          trainerId: picked.userId,
+          trainerName: picked.displayName,
+          trainerTag: picked.avatarEmoji || picked.displayName,
+          deductedTxId: ''
+        };
+        slotsState[`${updated.date}_${updated.hour}`] = updated;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess({
+            ok: true,
+            updatedSlots: [updated],
+            affectedMonths: ['2026-12'],
+            serverTimestamp: Date.now()
+          }))
+        });
+        return;
+      }
+      if (req.action === 'apiGetExportText' || req.action === 'getExportText') {
+        const bookedText = '🗓️ 12月訓練行事曆（2026-12｜僅已排定課程）\n📅 12/10（四）\n  • 10:00 🦁';
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess({
+            ok: true,
+            monthStr: '2026-12',
+            exportText: bookedText,
+            exportTextWithOpen: bookedText,
+            exportTextBookedOnly: bookedText
+          }))
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    await page.goto('/index.html');
+    await expect(page.locator('#loading')).toBeHidden();
+
+    // 1. 開啟臨時教練管理 Modal 並建立臨時教練
+    await page.click('#btnTempCoaches');
+    await expect(page.locator('#tempCoachModalBg')).toBeVisible();
+    await page.fill('#tempCoachNameInput', '代班重訓阿強');
+    await page.fill('#tempCoachEmojiInput', '🦁');
+    await page.click('#btnCreateTempCoach');
+
+    await expect(page.locator('#tempCoachList')).toContainText('🦁 代班重訓阿強');
+    await page.click('#btnCloseTempCoachModal');
+    await expect(page.locator('#tempCoachModalBg')).toBeHidden();
+
+    // 2. 在月曆視圖開啟 12/10 抽屜：確認未儲存草稿不顯示指派按鈕，已儲存 OPEN 時段顯示指派按鈕
+    await page.locator('.day-cell.has-open').first().click();
+    await expect(page.locator('#dayModalBg')).toBeVisible();
+    // 切換一個原本禁排的時段 11:00 為草稿 OPEN -> 不可出現指派按鈕
+    await page.locator('#daySlotList [data-slot-key="2026-12-10_11"]').click();
+    await expect(page.locator('#daySlotList .btn-slot-assign[data-assign-key="2026-12-10_11"]')).toHaveCount(0);
+    // 已儲存的 10:00 OPEN 顯示指派按鈕
+    await page.locator('#daySlotList .btn-slot-assign[data-assign-key="2026-12-10_10"]').click();
+
+    // 3. 在指派 Modal 選擇臨時教練（含 [臨時] 標籤）並確認指派
+    await expect(page.locator('#adminAssignModalBg')).toBeVisible();
+    await expect(page.locator('#adminAssignCoachSelect')).toContainText('🦁 代班重訓阿強 [臨時]');
+    await page.selectOption('#adminAssignCoachSelect', tempCoachId);
+    await page.click('#btnConfirmAdminAssign');
+
+    await expect(page.locator('#adminAssignModalBg')).toBeHidden();
+    await expect(page.locator('#toastEl')).toContainText('已成功指派教練');
+
+    // 4. 切至排課清單驗證月曆與清單正確顯示臨時教練，無 undefined
+    await page.click('#tabOverview');
+    const bookedSlot = page.locator('#viewOverview [data-slot-key="2026-12-10_10"]');
+    await expect(bookedSlot).toHaveClass(/booked/);
+    await expect(bookedSlot).toContainText('🦁');
+    await expect(bookedSlot).toContainText('臨時');
+    await expect(bookedSlot).not.toContainText('undefined');
+
+    // 5. 開啟匯出課表驗證純文字輸出正確顯示臨時教練 Emoji
+    await page.locator('#studentControls button[onclick="openExportModal()"]').click();
+    await expect(page.locator('#exportModalBg')).toBeVisible();
+    await expect(page.locator('#exportTextarea')).toHaveValue(/10:00 🦁/);
+  });
+
+  test('Case 19：管理者點擊已指派時段「取消指派」→ 退回未認領並可重新指派其他教練', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    const tempCoach = {
+      userId: 'TEMP_COACH_1733300000000_E2E2',
+      displayName: '臨時教練B',
+      avatarEmoji: '🦊',
+      role: 'trainer',
+      isTemp: true
+    };
+    const trainersState = [Object.assign({}, MOCK_TRAINER, { isTemp: false }), tempCoach];
+    const slotsState = {
+      '2026-12-10_10': {
+        scheduleId: 'SC_T19_A',
+        date: '2026-12-10',
+        hour: 10,
+        status: 'BOOKED',
+        trainerId: tempCoach.userId,
+        trainerName: tempCoach.displayName,
+        trainerTag: tempCoach.avatarEmoji,
+        deductedTxId: ''
+      }
+    };
+    let unassignCalled = false;
+
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(createBaseMonthData({
+            currentUser: MOCK_ADMIN_STUDENT,
+            trainers: trainersState,
+            slots: JSON.parse(JSON.stringify(slotsState))
+          })))
+        });
+        return;
+      }
+      if (req.action === 'apiAdminUnassignSlot' || req.action === 'adminUnassignSlot') {
+        unassignCalled = true;
+        const reopened = {
+          scheduleId: 'SC_T19_A',
+          date: '2026-12-10',
+          hour: 10,
+          status: 'OPEN',
+          trainerId: '',
+          trainerName: '',
+          trainerTag: '',
+          deductedTxId: ''
+        };
+        slotsState['2026-12-10_10'] = reopened;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess({
+            ok: true,
+            updatedSlots: [reopened],
+            affectedMonths: ['2026-12'],
+            serverTimestamp: Date.now()
+          }))
+        });
+        return;
+      }
+      if (req.action === 'apiAdminAssignSlot' || req.action === 'adminAssignSlot') {
+        const picked = trainersState.find(t => t.userId === req.targetCoachId);
+        const reassigned = {
+          scheduleId: 'SC_T19_A',
+          date: '2026-12-10',
+          hour: 10,
+          status: 'BOOKED',
+          trainerId: picked.userId,
+          trainerName: picked.displayName,
+          trainerTag: picked.avatarEmoji || picked.displayName,
+          deductedTxId: ''
+        };
+        slotsState['2026-12-10_10'] = reassigned;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess({
+            ok: true,
+            updatedSlots: [reassigned],
+            affectedMonths: ['2026-12'],
+            serverTimestamp: Date.now()
+          }))
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    page.on('dialog', async dialog => {
+      await dialog.accept();
+    });
+
+    await page.goto('/index.html');
+    await expect(page.locator('#loading')).toBeHidden();
+    await page.click('#tabOverview');
+
+    const slotEl = page.locator('#viewOverview [data-slot-key="2026-12-10_10"]');
+    await expect(slotEl).toHaveClass(/booked/);
+    await expect(slotEl).toContainText('🦊');
+
+    // 點擊已指派時段 -> 開啟管理抽屜 -> 點擊取消指派（觸發 confirm 二次確認）
+    await slotEl.click();
+    await expect(page.locator('#coachModalBg')).toBeVisible();
+    await page.click('#btnAdminUnassignSlot');
+
+    await expect(page.locator('#coachModalBg')).toBeHidden();
+    expect(unassignCalled).toBe(true);
+    await expect(slotEl).toHaveClass(/open/);
+    await expect(slotEl).toContainText('待認領');
+
+    // 可立即重新指派真實教練
+    await page.locator('.btn-slot-assign[data-assign-key="2026-12-10_10"]').click();
+    await expect(page.locator('#adminAssignModalBg')).toBeVisible();
+    await page.selectOption('#adminAssignCoachSelect', MOCK_TRAINER.userId);
+    await page.click('#btnConfirmAdminAssign');
+
+    await expect(page.locator('#adminAssignModalBg')).toBeHidden();
+    await expect(slotEl).toHaveClass(/booked/);
+    await expect(slotEl).toContainText('🧚‍♀️');
+  });
+
+  test('Case 20：管理者將臨時教練綁定至真實教練（含衝堂提示與成功轉移刷新月曆）', async ({ page }) => {
+    await setupMockLiffAndConfig(page);
+
+    const tempCoach = {
+      userId: 'TEMP_COACH_1733300000000_E2E3',
+      displayName: '待轉正阿強',
+      emoji: '🦁',
+      avatarEmoji: '🦁',
+      role: 'trainer',
+      isTemp: true,
+      bookedCount: 2
+    };
+    let boundDone = false;
+    let bindAttempt = 0;
+
+    await page.route(MOCK_API_URL, async route => {
+      const req = JSON.parse(route.request().postData() || '{}');
+      if (req.action === 'apiGetMonthData' || req.action === 'getMonthData') {
+        const slot = boundDone
+          ? {
+            scheduleId: 'SC_T20_A',
+            date: '2026-12-10',
+            hour: 10,
+            status: 'BOOKED',
+            trainerId: MOCK_TRAINER.userId,
+            trainerName: MOCK_TRAINER.displayName,
+            trainerTag: MOCK_TRAINER.avatarEmoji,
+            deductedTxId: ''
+          }
+          : {
+            scheduleId: 'SC_T20_A',
+            date: '2026-12-10',
+            hour: 10,
+            status: 'BOOKED',
+            trainerId: tempCoach.userId,
+            trainerName: tempCoach.displayName,
+            trainerTag: tempCoach.avatarEmoji,
+            deductedTxId: ''
+          };
+        const trainers = boundDone
+          ? [Object.assign({}, MOCK_TRAINER, { isTemp: false })]
+          : [Object.assign({}, MOCK_TRAINER, { isTemp: false }), tempCoach];
+
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess(createBaseMonthData({
+            currentUser: MOCK_ADMIN_STUDENT,
+            trainers: trainers,
+            slots: { '2026-12-10_10': slot }
+          })))
+        });
+        return;
+      }
+      if (req.action === 'apiGetTempCoaches' || req.action === 'getTempCoaches') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess({
+            ok: true,
+            groupId: MOCK_GROUP_ID,
+            tempCoaches: boundDone ? [] : [tempCoach],
+            realCoaches: [{ userId: MOCK_TRAINER.userId, displayName: MOCK_TRAINER.displayName, avatarEmoji: MOCK_TRAINER.avatarEmoji }]
+          }))
+        });
+        return;
+      }
+      if (req.action === 'apiBindTempCoach' || req.action === 'bindTempCoach') {
+        bindAttempt++;
+        if (bindAttempt === 1) {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json; charset=utf-8',
+            body: JSON.stringify({
+              ok: false,
+              errorCode: 'BIND_CONFLICT',
+              conflictTarget: 'trainer',
+              message: '目標教練在 1 個時段已有衝堂，已中斷轉移',
+              conflicts: [
+                { groupId: MOCK_GROUP_ID_2, groupName: MOCK_GROUP_NAME_2, date: '2026-12-10', hour: 10, myRole: 'trainer' }
+              ]
+            })
+          });
+          return;
+        }
+        boundDone = true;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json; charset=utf-8',
+          body: JSON.stringify(wrapApiSuccess({
+            ok: true,
+            transferredCount: 2,
+            tempCoachId: tempCoach.userId,
+            realCoachId: MOCK_TRAINER.userId,
+            affectedMonths: ['2026-10', '2026-12'],
+            trainers: [Object.assign({}, MOCK_TRAINER, { isTemp: false })]
+          }))
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json; charset=utf-8',
+        body: JSON.stringify(wrapApiSuccess({ ok: true }))
+      });
+    });
+
+    page.on('dialog', async dialog => {
+      await dialog.accept();
+    });
+
+    await page.goto('/index.html');
+    await expect(page.locator('#loading')).toBeHidden();
+    await page.click('#tabOverview');
+    await expect(page.locator('#viewOverview [data-slot-key="2026-12-10_10"]')).toContainText('🦁');
+
+    // 開啟臨時教練管理 -> 點擊綁定真實教練
+    await page.click('#btnTempCoaches');
+    await expect(page.locator('#tempCoachModalBg')).toBeVisible();
+    await expect(page.locator('#tempCoachList')).toContainText('待轉正阿強');
+    await expect(page.locator('#tempCoachList')).toContainText('名下課表：2 堂');
+
+    await page.click(`.btn-temp-bind[data-bind-id="${tempCoach.userId}"]`);
+    await expect(page.locator('#tempCoachBindBox')).toBeVisible();
+    await page.selectOption('#bindRealCoachSelect', MOCK_TRAINER.userId);
+
+    // 第一次嘗試：回傳衝堂 -> 顯示衝堂時段，臨時教練仍在列表中
+    await page.click('#btnConfirmBindTempCoach');
+    await expect(page.locator('#bindConflictBox')).toBeVisible();
+    await expect(page.locator('#bindConflictBox')).toContainText('12/10 10:00');
+    await expect(page.locator('#bindConflictBox')).toContainText(MOCK_GROUP_NAME_2);
+    await expect(page.locator('#tempCoachList')).toContainText('待轉正阿強');
+
+    // 第二次嘗試：成功轉移 -> 臨時教練自管理列表消失，月曆更新為真實教練 🧚‍♀️
+    await page.click('#btnConfirmBindTempCoach');
+    await expect(page.locator('#tempCoachBindBox')).toBeHidden();
+    await expect(page.locator('#tempCoachList')).toContainText('目前尚未建立任何臨時教練');
+    await page.click('#btnCloseTempCoachModal');
+    await expect(page.locator('#viewOverview [data-slot-key="2026-12-10_10"]')).toContainText('🧚‍♀️');
+    await expect(page.locator('#viewOverview [data-slot-key="2026-12-10_10"]')).not.toContainText('臨時');
+  });
 });

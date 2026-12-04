@@ -5,6 +5,17 @@ var _GAS_INSTANCE_WARM = false;
 var _REQ_CACHE = null;
 var _REQ_META = null;
 var _PERF_CTX = null;
+const TEMP_COACH_PREFIX = 'TEMP_COACH_';
+const DEFAULT_TEMP_COACH_EMOJIS = ['👤', '🏋️', '⚡', '🔥', '🦁', '🦊', '🐻', '🐯', '🦅', '🐺', '🦈', '🎯'];
+
+function isTempCoachId(userId) {
+  return typeof userId === 'string' && userId.trim().startsWith(TEMP_COACH_PREFIX);
+}
+
+function generateTempCoachId() {
+  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+  return `${TEMP_COACH_PREFIX}${Date.now()}_${rand}`;
+}
 
 function createEmptyRequestCache_() {
   return {
@@ -317,19 +328,20 @@ function invalidateMonthCache(groupId, yearMonth, options) {
   const keySet = new Set();
   monthList.forEach(ym => keySet.add(getMonthCacheKey(groupId, ym)));
 
-  // 同步失效該群組所有 active 成員（及額外指定成員）對應月份的跨群忙碌快取 busy_{uid}_{ym}
+  // 同步失效該群組所有 active 真實成員（及額外指定真實成員）對應月份的跨群忙碌快取 busy_{uid}_{ym}
   const memberIdSet = new Set();
   if (opts.skipUsersLookup !== true) {
     try {
       const activeUsers = getActiveGroupUsers(groupId);
       activeUsers.forEach(u => {
-        if (u && u.userId) memberIdSet.add(u.userId);
+        if (u && u.userId && !isTempCoachId(u.userId)) memberIdSet.add(u.userId);
       });
     } catch (e) {}
   }
   if (Array.isArray(opts.extraUserIds)) {
     opts.extraUserIds.forEach(uid => {
-      if (uid) memberIdSet.add(String(uid).trim());
+      const cleanUid = String(uid || '').trim();
+      if (cleanUid && !isTempCoachId(cleanUid)) memberIdSet.add(cleanUid);
     });
   }
   memberIdSet.forEach(uid => {
@@ -722,7 +734,7 @@ function filterBusyMapExcludingGroup_(allBusyMap, excludeGroupId) {
 }
 
 function getUserBusySlotsInOtherGroups(userId, excludeGroupId, yearMonth, preloadedSchedulesData) {
-  if (!userId || !yearMonth) return {};
+  if (!userId || !yearMonth || isTempCoachId(userId)) return {};
   const cleanExclude = String(excludeGroupId || '').trim();
 
   // 單一群組使用者無他群可撞，直接回傳空物件避免無謂查快取或掃描 Schedules
@@ -794,7 +806,7 @@ function findCrossGroupConflicts(userId, excludeGroupId, dateStr, hour, preloade
   const cleanExclude = String(excludeGroupId || '').trim();
   const targetDate = formatDateCell(dateStr);
   const targetHour = Number(hour);
-  if (!cleanUserId || !targetDate || isNaN(targetHour)) return [];
+  if (!cleanUserId || isTempCoachId(cleanUserId) || !targetDate || isNaN(targetHour)) return [];
 
   // 防線 3（寫必穿透）：寫入型撞課檢核嚴禁依賴快取，強制直讀最新 Users 與 Schedules
   const sourceGroups = Array.isArray(preloadedActiveGroups)
@@ -1264,9 +1276,9 @@ function isGroupRegistered(groupId) {
     return rec.status === 'active';
   }
 
-  // 既有群組無縫補登（Lazy Migration）：若 Groups 查無紀錄，但 Users 已有 active student/trainer
+  // 既有群組無縫補登（Lazy Migration）：若 Groups 查無紀錄，但 Users 已有 active 真實 student/trainer
   const activeUsers = getActiveGroupUsers(groupId);
-  const qualified = activeUsers.filter(u => u.role === 'student' || u.role === 'trainer');
+  const qualified = activeUsers.filter(u => (u.role === 'student' || u.role === 'trainer') && !isTempCoachId(u.userId));
   if (qualified.length === 0) {
     return false;
   }
@@ -2094,7 +2106,7 @@ function batchUpdateGroupMembers(groupId, updates) {
       const item = updates[j];
       if (!item || !item.userId) continue;
       const uid = String(item.userId).trim();
-      if (uid === '__TEST_DUMMY_STUDENT__') continue;
+      if (uid === '__TEST_DUMMY_STUDENT__' || isTempCoachId(uid)) continue;
       if (activeRowMap[uid] === undefined) continue;
 
       const row = data[activeRowMap[uid]];
@@ -2106,10 +2118,10 @@ function batchUpdateGroupMembers(groupId, updates) {
       normalizedUpdates[uid] = { role: targetRole, isGroupAdmin: targetIsAdmin };
     }
 
-    // 模擬套用後檢查：群組內不可移除最後一位 isGroupAdmin
+    // 模擬套用後檢查：群組內不可移除最後一位 isGroupAdmin（排除測試替身與臨時教練）
     let remainingAdminCount = 0;
     Object.keys(activeRowMap).forEach(uid => {
-      if (uid === '__TEST_DUMMY_STUDENT__') return;
+      if (uid === '__TEST_DUMMY_STUDENT__' || isTempCoachId(uid)) return;
       const row = data[activeRowMap[uid]];
       const isAdminAfter = normalizedUpdates[uid] !== undefined
         ? normalizedUpdates[uid].isGroupAdmin
@@ -2173,7 +2185,31 @@ function markUserLeft(groupId, userId) {
   }
 }
 
+function deleteUserRow(groupId, userId) {
+  const cleanGid = String(groupId || '').trim();
+  const cleanUid = String(userId || '').trim();
+  if (!cleanGid || !cleanUid) return { deleted: false };
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
+  if (!sheet) return { deleted: false };
+  const data = sheet.getDataRange().getValues();
+  let deleted = false;
+  for (let i = data.length - 1; i >= 1; i--) {
+    if (String(data[i][0] || '').trim() === cleanGid && String(data[i][1] || '').trim() === cleanUid) {
+      sheet.deleteRow(i + 1);
+      deleted = true;
+    }
+  }
+  if (deleted) {
+    invalidateUserCache(cleanGid, cleanUid);
+    if (!isTempCoachId(cleanUid)) {
+      invalidateUserBusyCache(cleanUid);
+    }
+  }
+  return { deleted: deleted };
+}
+
 function fetchGroupMemberName(groupId, userId) {
+  if (!userId || isTempCoachId(userId)) return '臨時教練';
   if (isSandboxGroupId(groupId)) return '群組成員';
   try {
     const url = `https://api.line.me/v2/bot/group/${groupId}/member/${userId}`;
@@ -2209,14 +2245,14 @@ function replyMessages(replyToken, messages, fallbackTargetId) {
   });
   if (res.getResponseCode() !== 200) {
     logError(fallbackTargetId || '', 'LINE_REPLY_ERROR', `HTTP ${res.getResponseCode()}: ${res.getContentText()}`, JSON.stringify(messages));
-    if (fallbackTargetId) {
+    if (fallbackTargetId && !isTempCoachId(fallbackTargetId)) {
       pushMessages(fallbackTargetId, messages);
     }
   }
 }
 
 function pushMessages(toId, messages) {
-  if (!toId) return;
+  if (!toId || isTempCoachId(toId)) return;
   const res = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/push', {
     method: 'post',
     contentType: 'application/json',

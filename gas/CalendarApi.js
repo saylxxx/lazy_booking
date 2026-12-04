@@ -100,7 +100,9 @@ function buildSharedMonthPayload(groupId, targetMonth, preloadedSchedulesData) {
 
   return {
     hasStudent: hasStudent,
-    trainers: groupUsers.filter(u => u.role === 'trainer'),
+    trainers: groupUsers
+      .filter(u => u.role === 'trainer')
+      .map(u => Object.assign({}, u, { isTemp: isTempCoachId(u.userId) })),
     config: config,
     monthStr: targetMonth,
     monthDates: monthDates,
@@ -852,6 +854,82 @@ function apiSaveScheduleSettings(groupId, userId, startHour, endHour, defaultWee
   }
 }
 
+function validateSlotBookingConstraints_(groupId, targetTrainerId, dateStr, hour, data, numCols, options) {
+  const opts = options || {};
+  const config = getScheduleConfig(groupId);
+  const weekStartStr = getSundayStr(parseYmd(dateStr));
+  const weeklyMax = getWeeklyMax(groupId, weekStartStr, config.defaultWeeklyMax, { bypassCache: true });
+  const weekDates = getWeekDateList(weekStartStr);
+
+  let targetIdx = -1;
+  let weeklyBookedCount = 0;
+  let dailyBookedCount = 0;
+
+  for (let i = 1; i < data.length; i++) {
+    while (data[i].length < numCols) data[i].push('');
+    const r = data[i];
+    if (r[1] !== groupId) continue;
+    const dStr = formatDateCell(r[2]);
+    const hr = Number(r[3]);
+    const st = r[4];
+
+    if (dStr === dateStr && hr === Number(hour)) {
+      targetIdx = i;
+    }
+    if (st === 'BOOKED') {
+      if (weekDates.includes(dStr)) weeklyBookedCount++;
+      if (dStr === dateStr) dailyBookedCount++;
+    }
+  }
+
+  if (targetIdx === -1 || data[targetIdx][4] !== 'OPEN') {
+    return {
+      ok: false,
+      errorCode: 'SLOT_CONFLICT',
+      message: opts.isProxyAssign
+        ? '此時段未開放或已被指派，無法指派教練'
+        : '此時段剛剛已被預約，已為您更新最新課表'
+    };
+  }
+  if (weeklyBookedCount >= weeklyMax) {
+    return {
+      ok: false,
+      errorCode: 'LIMIT_EXCEEDED',
+      message: `該週已達上限（${weeklyMax} 堂），無法再預約。`
+    };
+  }
+  if (dailyBookedCount >= config.dailyMax) {
+    return {
+      ok: false,
+      errorCode: 'LIMIT_EXCEEDED',
+      message: `當日已達單日上限（${config.dailyMax} 堂），請改選其他日期。`
+    };
+  }
+
+  const oldRow = data[targetIdx];
+
+  // 雙向跨群組嚴格禁止撞課（不接受任何 forceConflict 繞過）
+  const crossBlock = checkBookingCrossGroupConflict(groupId, targetTrainerId, oldRow, dateStr, Number(hour), data);
+  if (crossBlock) {
+    if (opts.isProxyAssign && crossBlock.conflictTarget === 'trainer') {
+      return Object.assign({}, crossBlock, {
+        message: '該教練在同時段於其他群組已有排課，無法指派'
+      });
+    }
+    return crossBlock;
+  }
+
+  return {
+    ok: true,
+    targetIdx: targetIdx,
+    oldRow: oldRow,
+    weeklyBookedCount: weeklyBookedCount,
+    dailyBookedCount: dailyBookedCount,
+    weeklyMax: weeklyMax,
+    config: config
+  };
+}
+
 function apiBookSlot(groupId, userId, displayName, monthStr, dateStr, hour, silentPush) {
   const grp = resolveCalendarApiGroup(userId, groupId);
   if (!grp.ok || grp.needSelectGroup) return grp;
@@ -865,57 +943,22 @@ function apiBookSlot(groupId, userId, displayName, monthStr, dateStr, hour, sile
     if (!auth.capabilities.canBookSlots && !auth.capabilities.canPreviewTrainerView) {
       return { ok: false, errorCode: 'FORBIDDEN', message: '僅限教練可認領預約時段' };
     }
-    const config = getScheduleConfig(groupId);
-    const weekStartStr = getSundayStr(parseYmd(dateStr));
-    const weeklyMax = getWeeklyMax(groupId, weekStartStr, config.defaultWeeklyMax, { bypassCache: true });
-    const weekDates = getWeekDateList(weekStartStr);
 
     const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
     const data = sheet.getDataRange().getValues();
     const numCols = Math.max(11, sheet.getLastColumn());
 
-    let targetIdx = -1;
-    let weeklyBookedCount = 0;
-    let dailyBookedCount = 0;
-
-    for (let i = 1; i < data.length; i++) {
-      while (data[i].length < numCols) data[i].push('');
-      const r = data[i];
-      if (r[1] !== groupId) continue;
-      const dStr = formatDateCell(r[2]);
-      const hr = Number(r[3]);
-      const st = r[4];
-
-      if (dStr === dateStr && hr === Number(hour)) {
-        targetIdx = i;
+    const check = validateSlotBookingConstraints_(groupId, user.userId, dateStr, hour, data, numCols, { isProxyAssign: false });
+    if (!check.ok) {
+      if (check.errorCode === 'LIMIT_EXCEEDED') {
+        throw new Error(check.message);
       }
-      if (st === 'BOOKED') {
-        if (weekDates.includes(dStr)) weeklyBookedCount++;
-        if (dStr === dateStr) dailyBookedCount++;
-      }
+      return check;
     }
 
-    if (targetIdx === -1 || data[targetIdx][4] !== 'OPEN') {
-      return {
-        ok: false,
-        errorCode: 'SLOT_CONFLICT',
-        message: '此時段剛剛已被預約，已為您更新最新課表'
-      };
-    }
-    if (weeklyBookedCount >= weeklyMax) {
-      throw new Error(`該週已達上限（${weeklyMax} 堂），無法再預約。`);
-    }
-    if (dailyBookedCount >= config.dailyMax) {
-      throw new Error(`當日已達單日上限（${config.dailyMax} 堂），請改選其他日期。`);
-    }
-
-    const oldRow = data[targetIdx];
-
-    // 雙向跨群組嚴格禁止撞課（不接受任何 forceConflict 繞過）
-    const crossBlock = checkBookingCrossGroupConflict(groupId, user.userId, oldRow, dateStr, Number(hour), data);
-    if (crossBlock) {
-      return crossBlock;
-    }
+    const oldRow = check.oldRow;
+    const weeklyBookedCount = check.weeklyBookedCount;
+    const weeklyMax = check.weeklyMax;
 
     const now = new Date();
     const undoEntries = [{
@@ -1700,7 +1743,7 @@ function apiImportScheduleText(groupId, userId, fallbackMonthStr, rawText, dryRu
 function formatGroupMembersList(groupId) {
   const activeUsers = getActiveGroupUsers(groupId);
   return activeUsers
-    .filter(u => u && u.userId && u.userId !== TEST_DUMMY_STUDENT_ID)
+    .filter(u => u && u.userId && u.userId !== TEST_DUMMY_STUDENT_ID && !isTempCoachId(u.userId))
     .map(u => ({
       userId: u.userId,
       displayName: u.displayName || '群組成員',
@@ -1862,4 +1905,532 @@ function apiGetPersonalSchedule(userId, yearMonth) {
     conflictSlots: result.conflictSlots,
     summary: result.summary
   };
+}
+
+// ==========================================
+// 8.7 臨時教練代表、管理者代排與帳號綁定轉移（Task 09，純靜默 0 推播）
+// ==========================================
+function buildGroupTrainersList_(groupId) {
+  return getActiveGroupUsers(groupId)
+    .filter(u => u && u.role === 'trainer')
+    .map(u => Object.assign({}, u, { isTemp: isTempCoachId(u.userId) }));
+}
+
+function pickDefaultTempCoachEmoji_(activeUsers) {
+  const usedSet = new Set();
+  (activeUsers || []).forEach(u => {
+    const em = String((u && u.avatarEmoji) || '').trim();
+    if (em) usedSet.add(em);
+  });
+  for (let i = 0; i < DEFAULT_TEMP_COACH_EMOJIS.length; i++) {
+    if (!usedSet.has(DEFAULT_TEMP_COACH_EMOJIS[i])) {
+      return DEFAULT_TEMP_COACH_EMOJIS[i];
+    }
+  }
+  for (let n = 1; n <= 99; n++) {
+    const fallback = '👤' + n;
+    if (!usedSet.has(fallback)) return fallback;
+  }
+  return '👤';
+}
+
+function apiGetTempCoaches(groupId, userId) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
+  const user = requireActiveGroupMember(groupId, userId);
+  const auth = getUserCapabilitiesForGroup(groupId, user);
+  if (!auth.capabilities.canManageMembers) {
+    return { ok: false, errorCode: 'FORBIDDEN', message: '僅限群組管理員可管理臨時教練' };
+  }
+
+  const activeUsers = getActiveGroupUsers(groupId);
+  const schedulesData = readSheetValuesTracked(SHEETS.SCHEDULES) || [];
+  const bookedCountMap = {};
+  for (let i = 1; i < schedulesData.length; i++) {
+    const r = schedulesData[i];
+    if (r[1] !== groupId || r[4] !== 'BOOKED') continue;
+    const tid = String(r[5] || '').trim();
+    if (tid) {
+      bookedCountMap[tid] = (bookedCountMap[tid] || 0) + 1;
+    }
+  }
+
+  const tempCoaches = [];
+  const realCoaches = [];
+  activeUsers.forEach(u => {
+    if (!u || u.role !== 'trainer') return;
+    if (isTempCoachId(u.userId)) {
+      tempCoaches.push({
+        userId: u.userId,
+        displayName: u.displayName || '臨時教練',
+        emoji: u.avatarEmoji || '',
+        avatarEmoji: u.avatarEmoji || '',
+        isTemp: true,
+        bookedCount: bookedCountMap[u.userId] || 0
+      });
+    } else {
+      realCoaches.push({
+        userId: u.userId,
+        displayName: u.displayName || '教練',
+        emoji: u.avatarEmoji || '',
+        avatarEmoji: u.avatarEmoji || '',
+        isTemp: false
+      });
+    }
+  });
+
+  return {
+    ok: true,
+    groupId: groupId,
+    tempCoaches: tempCoaches,
+    realCoaches: realCoaches
+  };
+}
+
+function apiCreateTempCoach(groupId, userId, displayName, emoji, currentMonthStr) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
+  try {
+    const user = requireActiveGroupMember(groupId, userId);
+    const auth = getUserCapabilitiesForGroup(groupId, user);
+    if (!auth.capabilities.canManageMembers) {
+      return { ok: false, errorCode: 'FORBIDDEN', message: '僅限群組管理員可建立臨時教練' };
+    }
+
+    const cleanName = String(displayName || '').trim();
+    if (!cleanName || cleanName.length > 20) {
+      return { ok: false, errorCode: 'INVALID_PARAMS', message: '請輸入臨時教練名稱（1～20 字）' };
+    }
+
+    const activeUsers = getActiveGroupUsers(groupId, { bypassCache: true });
+    const rawEmoji = String(emoji || '').trim();
+    let finalEmoji = '';
+
+    if (rawEmoji) {
+      if (rawEmoji.length > 8) {
+        return { ok: false, errorCode: 'INVALID_PARAMS', message: '代表符號請控制在 8 個字元以內' };
+      }
+      const conflict = activeUsers.find(u => u && String(u.avatarEmoji || '').trim() === rawEmoji);
+      if (conflict) {
+        return {
+          ok: false,
+          errorCode: 'EMOJI_CONFLICT',
+          message: `符號「${rawEmoji}」已被「${conflict.displayName}」使用，請換一個符號`
+        };
+      }
+      finalEmoji = rawEmoji;
+    } else {
+      finalEmoji = pickDefaultTempCoachEmoji_(activeUsers);
+    }
+
+    const tempCoachId = generateTempCoachId();
+    const now = new Date();
+    const uSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.USERS);
+    uSheet.appendRow([groupId, tempCoachId, cleanName, 'trainer', 'active', now, finalEmoji, false]);
+
+    invalidateUserCache(groupId, tempCoachId);
+    const todayYm = Utilities.formatDate(now, 'Asia/Taipei', 'yyyy-MM');
+    const targetYm = currentMonthStr || todayYm;
+    invalidateMonthCache(groupId, targetYm, {
+      includeAdjacent: true,
+      months: [todayYm, targetYm],
+      skipUsersLookup: true
+    });
+
+    return {
+      ok: true,
+      coach: {
+        userId: tempCoachId,
+        displayName: cleanName,
+        emoji: finalEmoji,
+        avatarEmoji: finalEmoji,
+        role: 'trainer',
+        isTemp: true,
+        bookedCount: 0
+      },
+      trainers: buildGroupTrainersList_(groupId)
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function apiDeleteTempCoach(groupId, userId, tempCoachId, currentMonthStr) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
+  try {
+    const user = requireActiveGroupMember(groupId, userId);
+    const auth = getUserCapabilitiesForGroup(groupId, user);
+    if (!auth.capabilities.canManageMembers) {
+      return { ok: false, errorCode: 'FORBIDDEN', message: '僅限群組管理員可刪除臨時教練' };
+    }
+
+    const cleanTempId = String(tempCoachId || '').trim();
+    if (!isTempCoachId(cleanTempId)) {
+      return { ok: false, errorCode: 'INVALID_PARAMS', message: '無效的臨時教練 ID' };
+    }
+
+    const target = getUser(groupId, cleanTempId, { bypassCache: true });
+    if (!target || target.status !== 'active' || target.role !== 'trainer') {
+      return { ok: false, errorCode: 'NOT_FOUND', message: '找不到該臨時教練或已被移除' };
+    }
+
+    const sSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+    const sData = sSheet ? sSheet.getDataRange().getValues() : [];
+    let bookedCount = 0;
+    for (let i = 1; i < sData.length; i++) {
+      const r = sData[i];
+      if (r[1] === groupId && r[4] === 'BOOKED' && String(r[5] || '').trim() === cleanTempId) {
+        bookedCount++;
+      }
+    }
+    if (bookedCount > 0) {
+      return {
+        ok: false,
+        errorCode: 'TEMP_COACH_HAS_SCHEDULES',
+        message: `該臨時教練名下仍有 ${bookedCount} 堂已排課表，請先取消排課或綁定至真實教練`
+      };
+    }
+
+    deleteUserRow(groupId, cleanTempId);
+    invalidateUserCache(groupId, cleanTempId);
+    const todayYm = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM');
+    const targetYm = currentMonthStr || todayYm;
+    invalidateMonthCache(groupId, targetYm, {
+      includeAdjacent: true,
+      months: [todayYm, targetYm],
+      skipUsersLookup: true
+    });
+
+    return {
+      ok: true,
+      deletedCoachId: cleanTempId,
+      trainers: buildGroupTrainersList_(groupId)
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function apiAdminAssignSlot(groupId, userId, monthStr, dateStr, hour, targetCoachId) {
+  const cleanCoachId = String(targetCoachId || '').trim();
+  if (!cleanCoachId) {
+    return apiAdminUnassignSlot(groupId, userId, monthStr, dateStr, hour);
+  }
+
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
+  try {
+    const user = requireActiveGroupMember(groupId, userId);
+    const auth = getUserCapabilitiesForGroup(groupId, user);
+    if (!auth.capabilities.canManageMembers) {
+      return { ok: false, errorCode: 'FORBIDDEN', message: '僅限群組管理員可代為指派教練' };
+    }
+
+    const cleanDate = formatDateCell(dateStr);
+    const hr = Number(hour);
+    if (!cleanDate || cleanDate.length < 10 || isNaN(hr)) {
+      return { ok: false, errorCode: 'INVALID_PARAMS', message: '無效的日期或時段參數' };
+    }
+
+    const targetCoach = getUser(groupId, cleanCoachId, { bypassCache: true });
+    if (!targetCoach || targetCoach.status !== 'active' || targetCoach.role !== 'trainer') {
+      return { ok: false, errorCode: 'INVALID_COACH', message: '指定的教練不存在或非本群組有效教練' };
+    }
+
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+    const data = sheet.getDataRange().getValues();
+    const numCols = Math.max(11, sheet.getLastColumn());
+
+    const check = validateSlotBookingConstraints_(groupId, targetCoach.userId, cleanDate, hr, data, numCols, { isProxyAssign: true });
+    if (!check.ok) {
+      return check;
+    }
+
+    const oldRow = check.oldRow;
+    const now = new Date();
+    const upsertRes = upsertScheduleRow(groupId, {
+      scheduleId: oldRow[0],
+      date: cleanDate,
+      hour: hr,
+      status: 'BOOKED',
+      trainerId: targetCoach.userId,
+      trainerName: targetCoach.displayName,
+      courseName: oldRow[7] || '未定',
+      updatedAt: now,
+      deductedTxId: oldRow[9] || '',
+      studentIds: oldRow[10] || ''
+    }, { sheet: sheet, data: data, lastCol: numCols });
+
+    const affectedMonths = getAffectedMonthsForDate(cleanDate);
+    invalidateMonthCache(groupId, cleanDate.slice(0, 7), {
+      dateStr: cleanDate,
+      months: affectedMonths,
+      extraUserIds: isTempCoachId(targetCoach.userId) ? [] : [targetCoach.userId]
+    });
+
+    const coachTag = targetCoach.avatarEmoji || targetCoach.displayName;
+    const updatedSlot = {
+      scheduleId: upsertRes.scheduleId,
+      date: cleanDate,
+      hour: hr,
+      status: 'BOOKED',
+      trainerId: targetCoach.userId,
+      trainerName: targetCoach.displayName,
+      trainerTag: coachTag,
+      deductedTxId: oldRow[9] || ''
+    };
+
+    return {
+      ok: true,
+      updatedSlots: [updatedSlot],
+      affectedMonths: affectedMonths,
+      serverTimestamp: Date.now()
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function apiAdminUnassignSlot(groupId, userId, monthStr, dateStr, hour) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
+  try {
+    const user = requireActiveGroupMember(groupId, userId);
+    const auth = getUserCapabilitiesForGroup(groupId, user);
+    if (!auth.capabilities.canManageMembers) {
+      return { ok: false, errorCode: 'FORBIDDEN', message: '僅限群組管理員可取消指派教練' };
+    }
+
+    const cleanDate = formatDateCell(dateStr);
+    const hr = Number(hour);
+    if (!cleanDate || cleanDate.length < 10 || isNaN(hr)) {
+      return { ok: false, errorCode: 'INVALID_PARAMS', message: '無效的日期或時段參數' };
+    }
+
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+    const data = sheet.getDataRange().getValues();
+    const numCols = Math.max(11, sheet.getLastColumn());
+
+    let targetIdx = -1;
+    for (let i = 1; i < data.length; i++) {
+      while (data[i].length < numCols) data[i].push('');
+      const r = data[i];
+      if (r[1] === groupId && formatDateCell(r[2]) === cleanDate && Number(r[3]) === hr) {
+        targetIdx = i;
+        break;
+      }
+    }
+
+    if (targetIdx === -1 || data[targetIdx][4] !== 'BOOKED') {
+      return {
+        ok: false,
+        errorCode: 'SLOT_CONFLICT',
+        message: '此時段目前未指派教練或狀態已變更，已為您更新最新課表'
+      };
+    }
+
+    const oldRow = data[targetIdx];
+    if (String(oldRow[9] || '').trim()) {
+      return {
+        ok: false,
+        errorCode: 'SLOT_ALREADY_DEDUCTED',
+        message: '此時段已完成扣課，請先撤銷扣課紀錄後再取消指派'
+      };
+    }
+
+    const prevTrainerId = String(oldRow[5] || '').trim();
+    const now = new Date();
+    const upsertRes = upsertScheduleRow(groupId, {
+      scheduleId: oldRow[0],
+      date: cleanDate,
+      hour: hr,
+      status: 'OPEN',
+      trainerId: '',
+      trainerName: '',
+      courseName: '未定',
+      updatedAt: now,
+      deductedTxId: '',
+      studentIds: oldRow[10] || ''
+    }, { sheet: sheet, data: data, lastCol: numCols });
+
+    const affectedMonths = getAffectedMonthsForDate(cleanDate);
+    invalidateMonthCache(groupId, cleanDate.slice(0, 7), {
+      dateStr: cleanDate,
+      months: affectedMonths,
+      extraUserIds: (prevTrainerId && !isTempCoachId(prevTrainerId)) ? [prevTrainerId] : []
+    });
+
+    const updatedSlot = {
+      scheduleId: upsertRes.scheduleId,
+      date: cleanDate,
+      hour: hr,
+      status: 'OPEN',
+      trainerId: '',
+      trainerName: '',
+      trainerTag: '',
+      deductedTxId: ''
+    };
+
+    return {
+      ok: true,
+      updatedSlots: [updatedSlot],
+      affectedMonths: affectedMonths,
+      serverTimestamp: Date.now()
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function apiBindTempCoach(groupId, userId, tempCoachId, realCoachId, currentMonthStr) {
+  const grp = resolveCalendarApiGroup(userId, groupId);
+  if (!grp.ok || grp.needSelectGroup) return grp;
+  groupId = grp.groupId;
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) throw new Error('系統忙碌中，請稍後再試');
+  try {
+    const user = requireActiveGroupMember(groupId, userId);
+    const auth = getUserCapabilitiesForGroup(groupId, user);
+    if (!auth.capabilities.canManageMembers) {
+      return { ok: false, errorCode: 'FORBIDDEN', message: '僅限群組管理員可執行臨時教練綁定轉移' };
+    }
+
+    const cleanTempId = String(tempCoachId || '').trim();
+    const cleanRealId = String(realCoachId || '').trim();
+    if (!isTempCoachId(cleanTempId) || !cleanRealId || isTempCoachId(cleanRealId)) {
+      return { ok: false, errorCode: 'INVALID_PARAMS', message: '請選擇有效的臨時教練與真實教練' };
+    }
+
+    const tempCoach = getUser(groupId, cleanTempId, { bypassCache: true });
+    if (!tempCoach || tempCoach.status !== 'active' || tempCoach.role !== 'trainer') {
+      return { ok: false, errorCode: 'NOT_FOUND', message: '找不到該臨時教練或已被移除' };
+    }
+
+    const realCoach = getUser(groupId, cleanRealId, { bypassCache: true });
+    if (!realCoach || realCoach.status !== 'active' || realCoach.role !== 'trainer') {
+      return { ok: false, errorCode: 'INVALID_COACH', message: '目標真實教練不存在或尚未於本群組設為教練' };
+    }
+
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SCHEDULES);
+    const data = sheet ? sheet.getDataRange().getValues() : [];
+    const numCols = Math.max(11, sheet ? sheet.getLastColumn() : 11);
+
+    const tempSlots = [];
+    const sameGroupRealSlotKeys = new Set();
+    for (let i = 1; i < data.length; i++) {
+      while (data[i].length < numCols) data[i].push('');
+      const r = data[i];
+      if (r[1] !== groupId || r[4] !== 'BOOKED') continue;
+      const dStr = formatDateCell(r[2]);
+      const hr = Number(r[3]);
+      const tid = String(r[5] || '').trim();
+      if (tid === cleanTempId) {
+        tempSlots.push({ idx: i, date: dStr, hour: hr });
+      } else if (tid === cleanRealId) {
+        sameGroupRealSlotKeys.add(`${dStr}_${hr}`);
+      }
+    }
+
+    // 衝堂前置檢查（穿透快取：比對同群組與目標真實教練跨群組全部過去與未來 BOOKED 課表）
+    const conflicts = [];
+    if (tempSlots.length > 0) {
+      const realCoachGroups = getUserActiveGroups(cleanRealId, { bypassCache: true });
+      const currentGroupName = getGroupDisplayName(groupId, false);
+      tempSlots.forEach(slot => {
+        const key = `${slot.date}_${slot.hour}`;
+        if (sameGroupRealSlotKeys.has(key)) {
+          conflicts.push({
+            groupId: groupId,
+            groupName: currentGroupName,
+            myRole: 'trainer',
+            date: slot.date,
+            hour: slot.hour,
+            trainerName: realCoach.displayName
+          });
+        }
+        const crossFound = findCrossGroupConflicts(cleanRealId, groupId, slot.date, slot.hour, data, realCoachGroups);
+        crossFound.forEach(c => conflicts.push(c));
+      });
+    }
+
+    if (conflicts.length > 0) {
+      return {
+        ok: false,
+        errorCode: 'BIND_CONFLICT',
+        conflictTarget: 'trainer',
+        message: `目標教練在 ${conflicts.length} 個時段已有衝堂，已中斷轉移`,
+        conflicts: conflicts
+      };
+    }
+
+    const now = new Date();
+    const transferredMonthsSet = new Set();
+    const allAffectedMonthsSet = new Set();
+
+    tempSlots.forEach(slot => {
+      data[slot.idx][5] = realCoach.userId;
+      data[slot.idx][6] = realCoach.displayName;
+      data[slot.idx][8] = now;
+      const ym = slot.date.slice(0, 7);
+      if (ym) transferredMonthsSet.add(ym);
+      getAffectedMonthsForDate(slot.date).forEach(m => allAffectedMonthsSet.add(m));
+    });
+
+    Array.from(transferredMonthsSet).forEach(ym => {
+      const monthRows = [];
+      for (let i = 1; i < data.length; i++) {
+        if (data[i][1] !== groupId) continue;
+        if (formatDateCell(data[i][2]).slice(0, 7) !== ym) continue;
+        monthRows.push(data[i].slice());
+      }
+      replaceMonthScheduleRows(groupId, ym, monthRows);
+    });
+
+    deleteUserRow(groupId, cleanTempId);
+    invalidateUserCache(groupId, cleanTempId);
+
+    const todayYm = Utilities.formatDate(now, 'Asia/Taipei', 'yyyy-MM');
+    [shiftYearMonth(todayYm, -1), todayYm, shiftYearMonth(todayYm, 1)].forEach(m => allAffectedMonthsSet.add(m));
+    if (currentMonthStr) {
+      [shiftYearMonth(currentMonthStr, -1), currentMonthStr, shiftYearMonth(currentMonthStr, 1)].forEach(m => allAffectedMonthsSet.add(m));
+    }
+    const allAffectedMonths = Array.from(allAffectedMonthsSet);
+
+    invalidateMonthCache(groupId, todayYm, {
+      includeAdjacent: false,
+      months: allAffectedMonths,
+      extraUserIds: [cleanRealId]
+    });
+
+    return {
+      ok: true,
+      transferredCount: tempSlots.length,
+      tempCoachId: cleanTempId,
+      realCoachId: cleanRealId,
+      affectedMonths: allAffectedMonths,
+      trainers: buildGroupTrainersList_(groupId)
+    };
+  } finally {
+    lock.releaseLock();
+  }
 }
